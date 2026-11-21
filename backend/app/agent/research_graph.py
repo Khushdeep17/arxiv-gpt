@@ -31,8 +31,8 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Concurrency semaphore for Groq calls
-_GROQ_SEMAPHORE = asyncio.Semaphore(3)
+# Concurrency semaphore for Groq calls (bounds simultaneous out-flight LLM calls)
+_GROQ_SEMAPHORE = asyncio.Semaphore(settings.MAX_CONCURRENT_LLM_CALLS)
 
 
 class TraceStep(TypedDict):
@@ -47,6 +47,7 @@ class AgentState(TypedDict):
     raw_query: str
     max_results: int
     generate_pdf: bool
+    generate_synthesis: bool
     user_id: Optional[uuid.UUID]
     search_id: Optional[uuid.UUID]  # Phase 5: DB Search Session ID
     iteration: int
@@ -102,15 +103,16 @@ class ResearchGraph:
     @staticmethod
     def _record_trace(state: AgentState, node: str, status: str, details: str, start_time: float):
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        iter_num = state.get("iteration", 1)
         step: TraceStep = {
             "node": node,
-            "iteration": state["iteration"],
+            "iteration": iter_num,
             "status": status,
             "details": details,
             "duration_ms": elapsed_ms,
         }
-        state["execution_trace"].append(step)
-        logger.info("Graph [%s] (iter %d): %s (took %0.1fms)", node, state["iteration"], details, elapsed_ms)
+        state.setdefault("execution_trace", []).append(step)
+        logger.info("Graph [%s] (iter %d): %s (took %0.1fms)", node, iter_num, details, elapsed_ms)
 
     @classmethod
     async def plan_query_node(cls, state: AgentState) -> AgentState:
@@ -210,10 +212,27 @@ class ResearchGraph:
             )
             return state
 
-        summaries = await asyncio.gather(
+        raw_summaries = await asyncio.gather(
             *[_summarize_with_cache(p, db) for p in papers],
-            return_exceptions=False,
+            return_exceptions=True,
         )
+
+        summaries = []
+        for p, s in zip(papers, raw_summaries):
+            if isinstance(s, Exception):
+                logger.error("Paper summarization failed for '%s': %s", p.get("title", "")[:40], s)
+                first_author = p["authors"][0] if p.get("authors") else "Unknown"
+                year = p.get("published", "????")[:4]
+                summaries.append({
+                    "tldr": p.get("summary", "")[:300],
+                    "key_contributions": [],
+                    "methods": [],
+                    "results": [],
+                    "why_it_matters": "See paper.",
+                    "citation": f"{first_author} et al., {year}",
+                })
+            else:
+                summaries.append(s)
 
         state["enriched_papers"] = [
             {
@@ -270,8 +289,8 @@ class ResearchGraph:
         else:
             state["pdf_filename"] = None
 
-        # 2. Database Persistence
-        if db is not None:
+        # 2. Database Persistence (Strictly for authenticated users; guest mode is 100% ephemeral/anonymous)
+        if db is not None and state.get("user_id") is not None:
             try:
                 search_record = PersistenceService.record_search(
                     db=db,
@@ -287,6 +306,8 @@ class ResearchGraph:
                     state["search_id"] = search_record.id
             except Exception as exc:
                 logger.error("Failed to record search in state machine: %s", exc)
+        else:
+            state["search_id"] = None
 
         cls._record_trace(
             state,
@@ -303,9 +324,11 @@ class ResearchGraph:
         raw_query: str,
         max_results: int = 3,
         generate_pdf: bool = False,
+        generate_synthesis: bool = False,
         db: Optional[Session] = None,
         user_id: Optional[uuid.UUID] = None,
         max_iterations: int = 2,
+        on_stage: Optional[Any] = None,
     ) -> AgentState:
         """
         Executes the state machine graph to completion.
@@ -314,6 +337,7 @@ class ResearchGraph:
             "raw_query": raw_query,
             "max_results": max_results,
             "generate_pdf": generate_pdf,
+            "generate_synthesis": generate_synthesis,
             "user_id": user_id,
             "search_id": None,
             "iteration": 1,
@@ -330,11 +354,17 @@ class ResearchGraph:
         }
 
         # Step 1: Initial Query Planning
+        if on_stage:
+            await on_stage("PLANNING", 15, "Analyzing query intent & arXiv taxonomy...")
         state = await cls.plan_query_node(state)
 
         # Step 2: Cyclic Evaluator-Optimizer loop
         while True:
+            if on_stage:
+                await on_stage("FETCHING", 35, f"Fetching papers from arXiv (iteration {state['iteration']})...")
             state = await cls.fetch_papers_node(state)
+            if on_stage:
+                await on_stage("EVALUATING", 50, "Evaluating paper relevance against research query...")
             state = await cls.evaluate_relevance_node(state)
 
             # Conditional Edge: should we refine or proceed?
@@ -342,15 +372,27 @@ class ResearchGraph:
                 break
 
             # Self-Correction: refine query and loop back
+            if on_stage:
+                await on_stage("REFINING", 45, "Critic detected low relevance; refining search parameters...")
             state = await cls.refine_query_node(state)
 
         # Step 3: Parallel Summarization
+        if on_stage:
+            paper_count = len(state.get("papers", []))
+            await on_stage("SUMMARIZING", 65, f"Concurrently summarizing {paper_count} papers with Groq...")
         state = await cls.summarize_papers_node(state, db)
 
-        # Step 4: Cross-Document Synthesis
-        state = await cls.cross_synthesis_node(state)
+        # Step 4: Cross-Document Synthesis (Executed only when explicitly requested by user)
+        if state.get("generate_synthesis", False):
+            if on_stage:
+                await on_stage("SYNTHESIZING", 85, "Synthesizing cross-paper meta-analysis & comparative insights...")
+            state = await cls.cross_synthesis_node(state)
+        else:
+            state["synthesis"] = None
 
         # Step 5: Export & Persistence
+        if on_stage:
+            await on_stage("PERSISTING", 95, "Storing paper summaries & caching query results...")
         state = cls.persist_and_export_node(state, db)
 
         return state

@@ -1,9 +1,9 @@
 import React from "react";
 import PaperCard from "./PaperCard";
-import { downloadPdfUrl } from "../services/api";
+import { downloadPdfUrl, downloadPdfBlob } from "../services/api";
 import { FileDown, Sparkles, BookOpen } from "lucide-react";
 
-export default function PaperList({ papers, pdfFilename }) {
+export default function PaperList({ papers, pdfFilename, savedPaperUrls = [], onToggleSave }) {
   if (!papers || !papers.length) {
     return (
       <div className="bg-dark-card rounded-2xl border border-dark-border p-8 sm:p-12 text-center shadow-lg">
@@ -36,24 +36,18 @@ export default function PaperList({ papers, pdfFilename }) {
             {papers.length} {papers.length === 1 ? "paper" : "papers"}
           </span>
         </div>
-
-        {pdfFilename && (
-          <a
-            href={downloadPdfUrl(pdfFilename)}
-            download
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold text-white
-                       bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 shadow-sm shadow-emerald-950 transition-colors self-start sm:self-auto cursor-pointer"
-          >
-            <FileDown className="w-4 h-4" />
-            <span>Download Report (PDF)</span>
-          </a>
-        )}
       </div>
 
       {/* Paper Cards List */}
       <div className="space-y-5">
         {papers.map((paper, i) => (
-          <PaperCard key={paper.id || i} paper={paper} index={i + 1} />
+          <PaperCard
+            key={paper.id || i}
+            paper={paper}
+            index={i + 1}
+            isSaved={Boolean(savedPaperUrls && savedPaperUrls.includes(paper.url))}
+            onToggleSave={onToggleSave}
+          />
         ))}
       </div>
 
@@ -68,15 +62,22 @@ export default function PaperList({ papers, pdfFilename }) {
               Download the structured report with full TL;DRs, citations, and key contributions.
             </p>
           </div>
-          <a
-            href={downloadPdfUrl(pdfFilename)}
-            download
+          <button
+            type="button"
+            onClick={() => {
+              try {
+                downloadPdfBlob(pdfFilename, "research_report");
+              } catch (err) {
+                console.error("PDF download failed:", err);
+                window.open(downloadPdfUrl(pdfFilename), "_blank");
+              }
+            }}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold text-white
                        bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 shadow-md shadow-indigo-950/50 transition-colors shrink-0 cursor-pointer"
           >
             <FileDown className="w-4 h-4" />
             <span>Download PDF Dossier</span>
-          </a>
+          </button>
         </div>
       )}
     </div>

@@ -52,24 +52,16 @@ describe("SynthesisCard Component", () => {
     ).toBeInTheDocument();
   });
 
-  test("displays self-corrected badge and toggles execution trace viewer", () => {
-    render(
-      <SynthesisCard
-        synthesis={mockSynthesis}
-        optimizedQuery="quantum error correction"
-        executionTrace={mockExecutionTrace}
-      />
-    );
+  test("renders clean meta-review badge and structure without debug clutter", () => {
+    render(<SynthesisCard synthesis={mockSynthesis} />);
 
-    expect(screen.getByText(/Self-Corrected/i)).toBeInTheDocument();
+    expect(screen.getByText(/Comparative Meta-Review/i)).toBeInTheDocument();
+    expect(screen.getByText(/Consensus & Patterns/i)).toBeInTheDocument();
+    expect(screen.getByText(/Contrasts & Trade-offs/i)).toBeInTheDocument();
+    expect(screen.getByText(/Open Research Gaps/i)).toBeInTheDocument();
 
-    const traceButton = screen.getByRole("button", { name: /state graph trace/i });
-    expect(traceButton).toBeInTheDocument();
-
-    // Click to open trace drawer
-    fireEvent.click(traceButton);
-    expect(screen.getByText("planner")).toBeInTheDocument();
-    expect(screen.getByText("refine_query")).toBeInTheDocument();
-    expect(screen.getByText("synthesizer")).toBeInTheDocument();
+    // Debug elements must not exist
+    expect(screen.queryByText(/Autonomous Execution Timeline/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Targeted arXiv Query/i)).not.toBeInTheDocument();
   });
 });

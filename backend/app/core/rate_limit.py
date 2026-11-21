@@ -1,0 +1,62 @@
+"""
+Endpoint-Specific Sliding-Window Rate Limiting Dependency.
+
+Provides fine-grained, tiered throttling for compute-expensive operations
+(e.g., LLM inference, multi-agent workflows, comparative synthesis)
+distinct from global network DDoS limits.
+"""
+import hashlib
+from typing import Callable
+from fastapi import HTTPException, Request, status
+from app.core.config import settings
+from app.core.redis import check_rate_limit
+
+
+def rate_limit(guest_limit: int = 3, user_limit: int = 8, window_seconds: int = 60) -> Callable:
+    """
+    Returns a FastAPI dependency that enforces endpoint-specific sliding-window limits.
+
+    Parameters:
+      guest_limit: Maximum requests per window for anonymous IP-based clients.
+      user_limit: Maximum requests per window for authenticated Bearer-token clients.
+      window_seconds: Rolling window duration in seconds (default 60).
+    """
+    async def dependency(request: Request) -> None:
+        if not settings.ENABLE_RATE_LIMITER:
+            return
+
+        forwarded = request.headers.get("X-Forwarded-For")
+        client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
+
+        # Skip rate limiting for internal testclient unless explicitly instructed via test header
+        if (request.client and request.client.host == "testclient") and not request.headers.get("X-Test-Enforce-Rate-Limit"):
+            return
+
+        auth_header = request.headers.get("Authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            raw_token = auth_header.split("Bearer ", 1)[1].strip()
+            token_hash = hashlib.sha256(raw_token.encode()).hexdigest()[:16]
+            identifier = f"endpoint:{request.url.path}:user:{token_hash}"
+            limit = user_limit
+        else:
+            identifier = f"endpoint:{request.url.path}:ip:{client_ip}"
+            limit = guest_limit
+
+        allowed, remaining, retry_after = await check_rate_limit(
+            identifier=identifier,
+            limit=limit,
+            window_seconds=window_seconds,
+        )
+
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many AI requests. Please wait {retry_after}s before trying again.",
+                headers={
+                    "Retry-After": str(retry_after),
+                    "X-RateLimit-Limit": str(limit),
+                    "X-RateLimit-Remaining": "0",
+                },
+            )
+
+    return dependency

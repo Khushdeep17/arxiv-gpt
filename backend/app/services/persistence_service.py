@@ -3,10 +3,10 @@ import uuid
 import logging
 from typing import List, Dict, Optional, Any
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
-from app.models.db_models import Paper, Summary, Search, SearchPaper
+from app.models.db_models import Paper, Summary, Search, SearchPaper, SavedPaper
 
 logger = logging.getLogger(__name__)
 
@@ -259,11 +259,18 @@ class PersistenceService:
         if user_id is None and not allow_unscoped:
             return []
 
-        stmt = select(Search)
+        stmt = (
+            select(Search)
+            .options(
+                selectinload(Search.search_papers)
+                .selectinload(SearchPaper.paper)
+                .selectinload(Paper.summaries)
+            )
+        )
         if user_id is not None:
             stmt = stmt.where(Search.user_id == user_id)
 
-        stmt = stmt.order_by(Search.created_at.desc()).limit(limit)
+        stmt = stmt.order_by(Search.is_pinned.desc(), Search.created_at.desc()).limit(limit)
         searches = db.scalars(stmt).all()
 
         results = []
@@ -309,6 +316,8 @@ class PersistenceService:
             results.append({
                 "id": str(s.id),
                 "query": s.query,
+                "title": s.title or s.query,
+                "is_pinned": bool(s.is_pinned),
                 "optimized_query": s.optimized_query,
                 "timestamp": s.created_at.strftime("%Y-%m-%d %H:%M:%S") if s.created_at else "",
                 "pdf_filename": s.pdf_filename,
@@ -317,4 +326,278 @@ class PersistenceService:
             })
 
         return results
+
+    @staticmethod
+    def update_search(
+        db: Session,
+        search_id: uuid.UUID,
+        user_id: uuid.UUID,
+        title: Optional[str] = None,
+        is_pinned: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Updates metadata (custom renamed title, pinned status) for a user's search session.
+        Enforces user ownership to prevent unauthorized tampering.
+        """
+        search = db.scalar(select(Search).where(Search.id == search_id, Search.user_id == user_id))
+        if not search:
+            return None
+
+        if title is not None:
+            clean_title = title.strip()
+            search.title = clean_title if clean_title else None
+        if is_pinned is not None:
+            search.is_pinned = is_pinned
+
+        try:
+            db.commit()
+            db.refresh(search)
+            return {
+                "id": str(search.id),
+                "query": search.query,
+                "title": search.title or search.query,
+                "is_pinned": bool(search.is_pinned),
+                "timestamp": search.created_at.strftime("%Y-%m-%d %H:%M:%S") if search.created_at else "",
+                "pdf_filename": search.pdf_filename,
+                "synthesis": search.synthesis,
+            }
+        except Exception as exc:
+            db.rollback()
+            logger.error(f"Failed to update search {search_id}: {exc}")
+            raise
+
+    @staticmethod
+    def update_search_synthesis(
+        db: Session,
+        search_id: uuid.UUID,
+        synthesis: Dict[str, Any],
+        pdf_filename: Optional[str] = None,
+        user_id: Optional[uuid.UUID] = None,
+    ) -> Optional[Search]:
+        """
+        Updates synthesis and optionally regenerated pdf_filename for an existing search.
+        Enforces user ownership if user_id is provided.
+        """
+        stmt = select(Search).where(Search.id == search_id)
+        if user_id is not None:
+            stmt = stmt.where(Search.user_id == user_id)
+        search = db.scalar(stmt)
+        if not search:
+            return None
+
+        search.synthesis = synthesis
+        if pdf_filename:
+            search.pdf_filename = pdf_filename
+
+        try:
+            db.commit()
+            db.refresh(search)
+            return search
+        except Exception as exc:
+            db.rollback()
+            logger.error(f"Failed to update search synthesis {search_id}: {exc}")
+            raise
+
+    @staticmethod
+    def update_search_pdf(
+        db: Session,
+        search_id: uuid.UUID,
+        pdf_filename: str,
+        user_id: Optional[uuid.UUID] = None,
+    ) -> Optional[Search]:
+        """
+        Updates the pdf_filename for an existing search session.
+        Enforces user ownership if user_id is provided.
+        """
+        stmt = select(Search).where(Search.id == search_id)
+        if user_id is not None:
+            stmt = stmt.where(Search.user_id == user_id)
+        search = db.scalar(stmt)
+        if not search:
+            return None
+
+        search.pdf_filename = pdf_filename
+        try:
+            db.commit()
+            db.refresh(search)
+            return search
+        except Exception as exc:
+            db.rollback()
+            logger.error(f"Failed to update search pdf {search_id}: {exc}")
+            raise
+
+    @staticmethod
+    def delete_search(
+        db: Session,
+        search_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> bool:
+        """
+        Permanently deletes a search session and cascades to related associations.
+        Enforces user ownership to prevent unauthorized deletion.
+        """
+        search = db.scalar(select(Search).where(Search.id == search_id, Search.user_id == user_id))
+        if not search:
+            return False
+
+        try:
+            db.delete(search)
+            db.commit()
+            logger.info(f"Permanently deleted search session {search_id} for user {user_id}")
+            return True
+        except Exception as exc:
+            db.rollback()
+            logger.error(f"Failed to delete search session {search_id}: {exc}")
+            raise
+
+    # ---------------------------------------------------------------------------
+    # Saved Papers / Bookmarking Operations
+    # ---------------------------------------------------------------------------
+
+    @staticmethod
+    def toggle_saved_paper(
+        db: Session,
+        user_id: uuid.UUID,
+        paper_dict: Dict[str, Any],
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Toggles bookmark status of a paper for a user.
+        If already saved, un-saves it; if not saved, saves it.
+        Returns {"is_saved": bool, "paper_id": str, "url": str}
+        """
+        paper = PersistenceService.get_or_create_paper(db, paper_dict)
+        summary_obj = paper_dict.get("summary")
+        if isinstance(summary_obj, dict):
+            PersistenceService.save_summary(
+                db=db,
+                paper_id=paper.id,
+                summary_data=summary_obj,
+                model_name=settings.SUMMARY_MODEL_NAME,
+                prompt_version=settings.SUMMARY_PROMPT_VERSION,
+            )
+
+        existing = db.scalar(
+            select(SavedPaper).where(
+                SavedPaper.user_id == user_id,
+                SavedPaper.paper_id == paper.id,
+            )
+        )
+
+        if existing:
+            db.delete(existing)
+            db.commit()
+            return {"is_saved": False, "paper_id": str(paper.id), "url": paper.url}
+        else:
+            saved = SavedPaper(
+                user_id=user_id,
+                paper_id=paper.id,
+                notes=notes,
+            )
+            db.add(saved)
+            db.commit()
+            return {"is_saved": True, "paper_id": str(paper.id), "url": paper.url}
+
+    @staticmethod
+    def remove_saved_paper(
+        db: Session,
+        user_id: uuid.UUID,
+        paper_identifier: str,
+    ) -> bool:
+        """
+        Removes a saved paper by UUID or by arXiv URL.
+        """
+        stmt = select(SavedPaper).where(SavedPaper.user_id == user_id)
+        try:
+            target_uuid = uuid.UUID(paper_identifier)
+            stmt = stmt.where((SavedPaper.id == target_uuid) | (SavedPaper.paper_id == target_uuid))
+        except (ValueError, AttributeError):
+            paper = db.scalar(select(Paper).where(Paper.url == paper_identifier))
+            if not paper:
+                return False
+            stmt = stmt.where(SavedPaper.paper_id == paper.id)
+
+        saved = db.scalar(stmt)
+        if not saved:
+            return False
+
+        db.delete(saved)
+        db.commit()
+        return True
+
+    @staticmethod
+    def get_user_saved_papers(
+        db: Session,
+        user_id: uuid.UUID,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """
+        Returns all bookmarked papers for a user, ordered by saved_at DESC.
+        """
+        stmt = (
+            select(SavedPaper)
+            .options(
+                selectinload(SavedPaper.paper).selectinload(Paper.summaries)
+            )
+            .where(SavedPaper.user_id == user_id)
+            .order_by(SavedPaper.saved_at.desc())
+            .limit(limit)
+        )
+        saved_items = db.scalars(stmt).all()
+
+        results = []
+        for sp in saved_items:
+            p = sp.paper
+            if not p:
+                continue
+
+            summary_data = None
+            if p.summaries:
+                exact_match = next(
+                    (s for s in p.summaries
+                     if s.model_name == settings.SUMMARY_MODEL_NAME
+                     and s.prompt_version == settings.SUMMARY_PROMPT_VERSION),
+                    p.summaries[0],
+                )
+                summary_data = {
+                    "tldr": exact_match.tldr,
+                    "key_contributions": exact_match.key_contributions,
+                    "methods": exact_match.methods,
+                    "results": exact_match.results,
+                    "why_it_matters": exact_match.why_it_matters,
+                    "citation": exact_match.citation,
+                }
+
+            results.append({
+                "saved_id": str(sp.id),
+                "paper_id": str(p.id),
+                "title": p.title,
+                "authors": p.authors,
+                "published": p.published or "",
+                "category": p.category or "",
+                "url": p.url,
+                "arxiv_id": p.arxiv_id or PersistenceService.extract_arxiv_id(p.url),
+                "notes": sp.notes,
+                "saved_at": sp.saved_at.strftime("%Y-%m-%d %H:%M:%S") if sp.saved_at else "",
+                "summary": summary_data or {
+                    "tldr": "",
+                    "key_contributions": [],
+                    "methods": [],
+                    "results": [],
+                    "why_it_matters": "",
+                    "citation": "",
+                },
+            })
+
+        return results
+
+    @staticmethod
+    def get_saved_paper_urls(db: Session, user_id: uuid.UUID) -> List[str]:
+        """Returns set/list of URLs of papers saved by the user."""
+        stmt = (
+            select(Paper.url)
+            .join(SavedPaper, SavedPaper.paper_id == Paper.id)
+            .where(SavedPaper.user_id == user_id)
+        )
+        return list(db.scalars(stmt).all())
 

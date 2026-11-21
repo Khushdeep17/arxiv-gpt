@@ -10,6 +10,7 @@ import {
   loginUser,
   registerUser,
   fetchCurrentUser,
+  logoutUser,
 } from "../services/api";
 
 // ----------------------------------------------------------------
@@ -84,10 +85,20 @@ export function AuthProvider({ children }) {
   // Callers are responsible for clearing any private UI data
   // (e.g. history) after calling this.
   // ---------------------------------------------------------------
-  const logout = useCallback(() => {
-    tokenStorage.clear();
-    setToken(null);
-    setUser(null);
+  const logout = useCallback(async () => {
+    try {
+      await logoutUser();
+    } catch {
+      // ignore
+    } finally {
+      tokenStorage.clear();
+      setToken(null);
+      setUser(null);
+    }
+  }, []);
+
+  const updateUserData = useCallback((updatedFields) => {
+    setUser((prev) => (prev ? { ...prev, ...updatedFields } : null));
   }, []);
 
   const isAuthenticated = Boolean(user && token);
@@ -100,6 +111,7 @@ export function AuthProvider({ children }) {
     login,
     register,
     logout,
+    updateUserData,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

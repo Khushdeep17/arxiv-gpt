@@ -1,4 +1,4 @@
-import { formatApiError } from "./errorHandler";
+import { formatApiError, getRetryAfterSeconds } from "./errorHandler";
 
 describe("formatApiError", () => {
   test("handles undefined response as network error", () => {
@@ -94,6 +94,36 @@ describe("formatApiError", () => {
       },
     };
     expect(formatApiError(error)).toBe("Query too short");
+  });
+
+  test("handles 429 rate limit with string detail", () => {
+    const error = {
+      response: {
+        status: 429,
+        data: { detail: "Too many AI requests. Please wait 15s before trying again." },
+        headers: { "retry-after": "15" },
+      },
+    };
+    expect(formatApiError(error)).toBe("Too many AI requests. Please wait 15s before trying again.");
+  });
+
+  test("handles 429 rate limit without detail but with retry-after header", () => {
+    const error = {
+      response: {
+        status: 429,
+        data: {},
+        headers: { "retry-after": "18" },
+      },
+    };
+    expect(formatApiError(error)).toBe("Too many requests. Please wait 18s before trying again.");
+    expect(getRetryAfterSeconds(error)).toBe(18);
+  });
+
+  test("getRetryAfterSeconds returns null when header is absent or invalid", () => {
+    expect(getRetryAfterSeconds(null)).toBeNull();
+    expect(getRetryAfterSeconds({})).toBeNull();
+    expect(getRetryAfterSeconds({ response: { headers: {} } })).toBeNull();
+    expect(getRetryAfterSeconds({ response: { headers: { "retry-after": "invalid" } } })).toBeNull();
   });
 
   test("uses fallback message when no specific detail is available", () => {

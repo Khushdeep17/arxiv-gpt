@@ -76,6 +76,7 @@ class TestResearchGraph(unittest.TestCase):
                 raw_query="GNN molecules",
                 max_results=1,
                 generate_pdf=False,
+                generate_synthesis=True,
                 max_iterations=2,
             )
         )
@@ -96,6 +97,43 @@ class TestResearchGraph(unittest.TestCase):
         # Ensure durations are positive numbers
         for step in state["execution_trace"]:
             self.assertGreaterEqual(step["duration_ms"], 0.0)
+
+    @patch("app.agent.research_graph.QueryPlanner.plan_async")
+    @patch("app.agent.research_graph.ArxivService.fetch_papers_async")
+    @patch("app.agent.research_graph.SummarizerService.summarize_async")
+    @patch("app.agent.research_graph.SynthesisService.synthesize_async")
+    def test_synthesis_skipped_by_default(
+        self,
+        mock_synthesize,
+        mock_summarize,
+        mock_fetch,
+        mock_plan,
+    ):
+        """When generate_synthesis=False, synthesis step is omitted from execution."""
+        mock_plan.return_value = QueryPlan(
+            arxiv_categories=["cs.LG"],
+            search_terms=["GNN"],
+            intent="overview",
+        )
+        mock_fetch.return_value = ([self._sample_paper()], '("GNN") AND (cat:cs.LG)')
+        mock_summarize.return_value = self._sample_summary()
+
+        state = _run(
+            ResearchGraph.run(
+                raw_query="GNN molecules",
+                max_results=1,
+                generate_pdf=False,
+                generate_synthesis=False,
+                max_iterations=2,
+            )
+        )
+
+        self.assertEqual(len(state["enriched_papers"]), 1)
+        self.assertIsNone(state["synthesis"])
+        mock_synthesize.assert_not_called()
+
+        trace_nodes = [step["node"] for step in state["execution_trace"]]
+        self.assertNotIn("cross_synthesis", trace_nodes)
 
     @patch("app.agent.research_graph.QueryPlanner.plan_async")
     @patch("app.agent.research_graph.ArxivService.fetch_papers_async")

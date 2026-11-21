@@ -21,6 +21,9 @@ from app.services.query_planner import QueryPlanner, plan_to_arxiv_query
 
 logger = logging.getLogger(__name__)
 
+# Suppress verbose internal arxiv library rate-limit sleep logging from console spam
+logging.getLogger("arxiv").setLevel(logging.WARNING)
+
 # Transient network/service exceptions that warrant exponential retry
 TRANSIENT_ERRORS = (
     arxiv.ArxivError,
@@ -43,7 +46,7 @@ class ArxivService:
         """
         plan = await QueryPlanner.plan_async(query)
         optimized = plan_to_arxiv_query(plan)
-        logger.info("ArxivService: '%s' → '%s'", query[:60], optimized[:100])
+        logger.info("ArxivService: '%s' -> '%s'", query[:60], optimized[:100])
         return optimized
 
     # ------------------------------------------------------------------
@@ -58,7 +61,7 @@ class ArxivService:
     )
     def _search_arxiv(optimized_query: str, max_results: int = 5):
         """Execute a single arXiv search with an already-optimized query."""
-        client = arxiv.Client(page_size=max_results)
+        client = arxiv.Client(page_size=max_results, delay_seconds=2.0, num_retries=2)
         search = arxiv.Search(
             query=optimized_query,
             max_results=max_results,
@@ -93,14 +96,16 @@ class ArxivService:
     async def fetch_papers_async(query: str, max_results: int = 5) -> tuple[list, str]:
         """
         Full async pipeline:
-          1. QueryPlanner LLM call → structured arXiv query  (~200 ms)
+          1. QueryPlanner LLM call -> structured arXiv query (~200 ms) unless already optimized
           2. arXiv search (sync, run in executor so it doesn't block event loop)
           3. Returns (papers, optimized_query)
-
-        The arXiv client is synchronous by nature; we offload it to the
-        default ThreadPoolExecutor so the async loop stays unblocked.
         """
-        optimized_query = await ArxivService.build_query_async(query)
+        # If query is already boolean-formatted or contains category filters, bypass re-planning
+        if "cat:" in query or " AND " in query or " OR " in query:
+            optimized_query = query
+        else:
+            optimized_query = await ArxivService.build_query_async(query)
+
         loop = asyncio.get_event_loop()
         try:
             papers, oq = await loop.run_in_executor(
@@ -112,7 +117,7 @@ class ArxivService:
             logger.info("Fetched %d papers for query='%s'", len(papers), query[:60])
             return papers, oq
         except Exception as exc:
-            logger.error("arXiv fetch failed: %s", exc)
+            logger.warning("arXiv fetch failed: %s", exc)
             return [], optimized_query
 
     # ------------------------------------------------------------------

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import hashlib
 import logging
 from pathlib import Path
 import time
@@ -13,6 +14,7 @@ from app.api.auth import router as auth_router
 from app.api.routes import router
 from app.core.config import settings
 from app.core.logging import setup_logging
+from app.core.redis import check_rate_limit, close_redis
 from app.db.session import engine
 
 setup_logging()
@@ -35,14 +37,15 @@ async def lifespan(app: FastAPI):
     """Manage application startup and clean resource teardown."""
     logger.info("arXiv-GPT API starting up (environment=%s)", "render" if settings.RENDER else "local")
     yield
-    logger.info("arXiv-GPT API shutting down; disposing database engine pool")
+    logger.info("arXiv-GPT API shutting down; disposing database and redis pools")
     engine.dispose()
+    await close_redis()
 
 
 app = FastAPI(
     title="arXiv-GPT",
-    description="Production AI Research Assistant API",
-    version="2.0",
+    description="Distributed Production AI Research Assistant API",
+    version="2.1",
     lifespan=lifespan,
 )
 
@@ -51,8 +54,15 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    expose_headers=[
+        "Retry-After",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-Process-Time",
+        "X-Request-ID",
+    ],
 )
 
 
@@ -65,6 +75,49 @@ async def add_request_observability(request: Request, call_next):
     elapsed_ms = (time.perf_counter() - start) * 1000
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time"] = f"{elapsed_ms:.2f}ms"
+    return response
+
+
+@app.middleware("http")
+async def rate_limiting_middleware(request: Request, call_next):
+    """
+    Distributed Sliding-Window Rate Limiting Middleware.
+    Enforces per-user / per-IP request budgets and injects standard rate-limit headers.
+    """
+    path = request.url.path
+    if not settings.ENABLE_RATE_LIMITER:
+        return await call_next(request)
+
+    client_ip = request.client.host if request.client else "unknown"
+    if client_ip == "testclient" or request.method == "OPTIONS" or path in ("/health", "/favicon.ico") or path.startswith("/static"):
+        return await call_next(request)
+
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        raw_token = auth_header.split("Bearer ", 1)[1].strip()
+        token_hash = hashlib.sha256(raw_token.encode()).hexdigest()[:16]
+        identifier = f"user:{token_hash}"
+        limit = settings.RATE_LIMIT_AUTH_PER_MINUTE
+    else:
+        client_ip = request.client.host if request.client else "unknown"
+        identifier = f"ip:{client_ip}"
+        limit = settings.RATE_LIMIT_ANON_PER_MINUTE
+
+    allowed, remaining, retry_after = await check_rate_limit(identifier, limit=limit, window_seconds=60)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many requests. Please slow down."},
+            headers={
+                "Retry-After": str(retry_after),
+                "X-RateLimit-Limit": str(limit),
+                "X-RateLimit-Remaining": "0",
+            },
+        )
+
+    response = await call_next(request)
+    response.headers["X-RateLimit-Limit"] = str(limit)
+    response.headers["X-RateLimit-Remaining"] = str(remaining)
     return response
 
 
@@ -98,29 +151,37 @@ def _serve_index_or_api_status():
     return JSONResponse(
         {
             "service": "arXiv-GPT API",
-            "status": "running",
+            "version": "2.1",
+            "status": "operational",
             "docs": "/docs",
-            "note": "Frontend bundle not built into app/static; run React dev server or Docker build.",
         }
     )
 
 
-@app.api_route("/", methods=["GET", "HEAD"])
-def serve_react():
-    return _serve_index_or_api_status()
-
-
 @app.api_route("/health", methods=["GET", "HEAD"])
-def health():
+def health_check():
+    """Liveness probe used by Render health checks and container orchestrators."""
     return {"status": "ok"}
 
 
+@app.api_route("/", methods=["GET", "HEAD"])
+def serve_root():
+    """Serves the compiled React SPA index.html or API status metadata."""
+    return _serve_index_or_api_status()
+
+
 @app.get("/{full_path:path}")
-def catch_all(full_path: str):
-    """Serve root static files safely and fall back to index.html for React Router paths."""
-    if STATIC_DIR.is_dir():
-        static_root = STATIC_DIR.resolve()
-        candidate = (static_root / full_path).resolve()
-        if candidate.is_relative_to(static_root) and candidate.is_file():
-            return FileResponse(str(candidate))
+def serve_spa_catchall(full_path: str):
+    """
+    Fallback router for Single-Page Application (SPA) client-side HTML5 history routing.
+    Preserves direct deep-links (e.g. /login, /register, /settings) upon page refresh.
+    """
+    # Prevent intercepting API or docs routes
+    if (
+        full_path.startswith("auth/")
+        or full_path.startswith("api/")
+        or full_path.startswith("docs")
+        or full_path.startswith("openapi.json")
+    ):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
     return _serve_index_or_api_status()

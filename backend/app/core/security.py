@@ -1,4 +1,5 @@
 import logging
+import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 import argon2
@@ -105,6 +106,7 @@ def create_access_token(
         "iat": now,
         "exp": expire,
         "type": ACCESS_TOKEN_TYPE,
+        "jti": str(uuid.uuid4()),
     }
 
     if extra_claims:

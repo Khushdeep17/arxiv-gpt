@@ -14,6 +14,9 @@ alembic==1.20.1
 psycopg==3.3.6
 psycopg-binary==3.3.6
 
+# Caching & Distributed Systems
+redis==5.2.1
+
 # Authentication & Security
 PyJWT==2.9.0
 argon2-cffi==25.1.0
@@ -21,9 +24,6 @@ argon2-cffi==25.1.0
 # AI Research, Retrieval & PDF Export
 arxiv==2.4.0
 groq==0.37.1
-langchain==0.2.16
-langchain-core==0.2.43
-langchain-groq==0.1.9
 tenacity==8.5.0
 reportlab==4.4.9
 numpy==1.26.4

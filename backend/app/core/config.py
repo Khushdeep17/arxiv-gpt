@@ -1,7 +1,17 @@
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+# Robust .env discovery: checks repository root or backend directory if running from subfolder
+_repo_env = Path(__file__).resolve().parent.parent.parent / ".env"
+_backend_env = Path(__file__).resolve().parent.parent / ".env"
+
+if _repo_env.is_file():
+    load_dotenv(dotenv_path=_repo_env)
+elif _backend_env.is_file():
+    load_dotenv(dotenv_path=_backend_env)
+else:
+    load_dotenv()
 
 DEFAULT_LOCAL_CORS_ORIGINS = [
     "http://localhost:3000",
@@ -112,6 +122,9 @@ class Settings:
     SUMMARY_MODEL_NAME: str = os.getenv("SUMMARY_MODEL_NAME", "openai/gpt-oss-120b")
     SUMMARY_PROMPT_VERSION: str = os.getenv("SUMMARY_PROMPT_VERSION", "v1.0")
     SYNTHESIS_MODEL_NAME: str = os.getenv("SYNTHESIS_MODEL_NAME", "openai/gpt-oss-120b")
+    PLANNER_MODEL_NAME: str = os.getenv("PLANNER_MODEL_NAME", "qwen/qwen3.8-27b")
+    CHAT_MODEL_NAME: str = os.getenv("CHAT_MODEL_NAME", "openai/gpt-oss-120b")
+    MAX_CONCURRENT_LLM_CALLS: int = parse_int_env("MAX_CONCURRENT_LLM_CALLS", 10)
 
     # Authentication & JWT configuration
     JWT_SECRET_KEY: str | None = os.getenv("JWT_SECRET_KEY")
@@ -121,6 +134,12 @@ class Settings:
     # Deployment & CORS configuration
     RENDER: bool = is_render_environment()
     CORS_ORIGINS: list[str] = parse_cors_origins(os.getenv("CORS_ORIGINS"))
+
+    # Redis & Distributed Caching
+    REDIS_URL: str | None = os.getenv("REDIS_URL")
+    ENABLE_RATE_LIMITER: bool = os.getenv("ENABLE_RATE_LIMITER", "true").lower() in ("true", "1")
+    RATE_LIMIT_AUTH_PER_MINUTE: int = parse_int_env("RATE_LIMIT_AUTH_PER_MINUTE", 60)
+    RATE_LIMIT_ANON_PER_MINUTE: int = parse_int_env("RATE_LIMIT_ANON_PER_MINUTE", 20)
 
     def __init__(
         self,

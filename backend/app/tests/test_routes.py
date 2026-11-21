@@ -217,6 +217,165 @@ class TestRoutes(unittest.TestCase):
         data = response.json()
         self.assertEqual(len(data), 1)
         self.assertEqual(data[0]["query"], "scoped user query")
+        self.assertIn("is_pinned", data[0])
+        self.assertIn("title", data[0])
+
+    def test_history_update_and_delete_endpoints(self):
+        test_user_id = uuid.uuid4()
+        other_user_id = uuid.uuid4()
+        session = self.TestSession()
+        try:
+            from app.models.db_models import User
+            from app.services.persistence_service import PersistenceService
+
+            user1 = User(
+                id=test_user_id,
+                email="owner@example.com",
+                hashed_password=hash_password("Password123!"),
+                is_active=True,
+            )
+            user2 = User(
+                id=other_user_id,
+                email="stranger@example.com",
+                hashed_password=hash_password("Password123!"),
+                is_active=True,
+            )
+            session.add_all([user1, user2])
+            session.commit()
+
+            search = PersistenceService.record_search(
+                db=session,
+                query="machine learning fairness",
+                max_results=1,
+                enriched_papers=[],
+                user_id=test_user_id,
+            )
+            search_id = search.id
+        finally:
+            session.close()
+
+        owner_token = create_access_token(subject=str(test_user_id))
+        stranger_token = create_access_token(subject=str(other_user_id))
+
+        # 1. IDOR protection: stranger cannot rename or pin owner's search
+        res = self.client.patch(
+            f"/history/{search_id}",
+            json={"title": "Hacked Title", "is_pinned": True},
+            headers={"Authorization": f"Bearer {stranger_token}"},
+        )
+        self.assertEqual(res.status_code, 404)
+
+        # 2. Owner can rename and pin search
+        res = self.client.patch(
+            f"/history/{search_id}",
+            json={"title": "Custom Renamed Title", "is_pinned": True},
+            headers={"Authorization": f"Bearer {owner_token}"},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["title"], "Custom Renamed Title")
+        self.assertTrue(res.json()["is_pinned"])
+
+        # 3. IDOR protection: stranger cannot delete owner's search
+        del_res = self.client.delete(
+            f"/history/{search_id}",
+            headers={"Authorization": f"Bearer {stranger_token}"},
+        )
+        self.assertEqual(del_res.status_code, 404)
+
+        # 4. Owner can delete their search
+        del_res = self.client.delete(
+            f"/history/{search_id}",
+            headers={"Authorization": f"Bearer {owner_token}"},
+        )
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.json()["status"], "deleted")
+
+        # Verify search is gone from history
+        h_res = self.client.get("/history", headers={"Authorization": f"Bearer {owner_token}"})
+        self.assertEqual(len(h_res.json()), 0)
+
+    @patch("app.api.routes.SynthesisService.synthesize_async")
+    @patch("app.api.routes.PDFService.generate")
+    def test_synthesize_papers_on_demand_success(self, mock_pdf, mock_synthesize):
+        mock_synthesize.return_value = {
+            "executive_summary": "Comparative insights across retrieved papers.",
+            "consensus": ["Agreement point"],
+            "contrasts": ["Contrast point"],
+            "open_gaps": ["Research gap"],
+        }
+        mock_pdf.return_value = "arxiv_gpt_test_report.pdf"
+
+        sample_papers = [
+            {
+                "title": "Attention Is All You Need",
+                "authors": ["Vaswani et al."],
+                "published": "2017",
+                "category": "cs.CL",
+                "url": "https://arxiv.org/abs/1706.03762",
+                "summary": {"tldr": "Transformer architecture introduction."},
+            }
+        ]
+
+        res = self.client.post(
+            "/api/v1/research/synthesize",
+            json={
+                "query": "transformers architecture",
+                "papers": sample_papers,
+                "generate_pdf": True,
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["synthesis"]["executive_summary"], "Comparative insights across retrieved papers.")
+        self.assertEqual(data["pdf_filename"], "arxiv_gpt_test_report.pdf")
+        mock_synthesize.assert_called_once()
+        mock_pdf.assert_called_once()
+
+    def test_synthesize_papers_empty_list_returns_400(self):
+        res = self.client.post(
+            "/api/v1/research/synthesize",
+            json={
+                "query": "transformers",
+                "papers": [],
+                "generate_pdf": False,
+            },
+        )
+        self.assertEqual(res.status_code, 400)
+
+    @patch("app.api.routes.PDFService.generate")
+    def test_generate_pdf_endpoint_success(self, mock_pdf):
+        mock_pdf.return_value = "arxiv_gpt_test_ondemand.pdf"
+        sample_papers = [
+            {
+                "title": "Attention Is All You Need",
+                "authors": ["Vaswani et al."],
+                "published": "2017",
+                "category": "cs.CL",
+                "url": "https://arxiv.org/abs/1706.03762",
+                "summary": {"tldr": "Transformer architecture introduction."},
+            }
+        ]
+        res = self.client.post(
+            "/api/v1/research/pdf",
+            json={
+                "query": "transformers architecture",
+                "papers": sample_papers,
+                "synthesis": None,
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"pdf_filename": "arxiv_gpt_test_ondemand.pdf"})
+        mock_pdf.assert_called_once()
+
+    def test_generate_pdf_endpoint_empty_papers_returns_400(self):
+        res = self.client.post(
+            "/api/v1/research/pdf",
+            json={
+                "query": "transformers",
+                "papers": [],
+            },
+        )
+        self.assertEqual(res.status_code, 400)
 
 
 if __name__ == "__main__":

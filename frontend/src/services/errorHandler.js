@@ -2,9 +2,26 @@
  * errorHandler.js
  *
  * Diagnostic Error Formatter for API responses.
- * Differentiates network failures, 401, 403, 422, and 5xx responses
+ * Differentiates network failures, 401, 403, 422, 429, and 5xx responses
  * without leaking sensitive credentials or raw stack traces.
  */
+
+/**
+ * Extracts and parses the Retry-After header duration in seconds if present on a 429 response.
+ * Handles both lowercase and capitalized header variations across proxies and browsers.
+ */
+export function getRetryAfterSeconds(err) {
+  const headers = err?.response?.headers;
+  if (!headers) return null;
+  const raw = headers["retry-after"] || headers["Retry-After"];
+  if (raw) {
+    const seconds = parseInt(raw, 10);
+    if (!isNaN(seconds) && seconds > 0) {
+      return seconds;
+    }
+  }
+  return null;
+}
 
 export function formatApiError(err, fallbackMessage = "An unexpected error occurred.") {
   // If no response was received, this is an actual network or proxy failure
@@ -40,6 +57,17 @@ export function formatApiError(err, fallbackMessage = "An unexpected error occur
     return typeof data?.detail === "string" ? data.detail : "Validation error. Please verify your input parameters.";
   }
 
+  // 429 Too Many Requests (Rate Limiting)
+  if (status === 429) {
+    if (typeof data?.detail === "string") {
+      return data.detail;
+    }
+    const seconds = getRetryAfterSeconds(err);
+    return seconds
+      ? `Too many requests. Please wait ${seconds}s before trying again.`
+      : "Too many requests. Please slow down and try again shortly.";
+  }
+
   // 5xx Server Errors
   if (status >= 500) {
     return "The backend server encountered an error processing your request. Please try again later.";
@@ -52,4 +80,3 @@ export function formatApiError(err, fallbackMessage = "An unexpected error occur
 
   return fallbackMessage;
 }
-

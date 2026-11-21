@@ -22,6 +22,7 @@ returns a minimal plan built from the original query so the system stays online.
 import asyncio
 import json
 import logging
+import os
 import re
 from typing import TypedDict
 
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-PLANNER_MODEL = "llama-3.1-8b-instant"   # Fast + cheap; ideal for routing
+PLANNER_MODEL = settings.PLANNER_MODEL_NAME   # Fast + reliable structured output; ideal for routing
 
 INTENT_VALUES = (
     "overview",              # broad survey of a topic
@@ -110,8 +111,11 @@ def _get_sync_client() -> Groq:
 # Shared helpers
 # ---------------------------------------------------------------------------
 def _extract_plan_json(raw: str) -> QueryPlan:
-    """Strip markdown fences and parse the JSON plan."""
-    cleaned = re.sub(r"```(?:json)?", "", raw).strip()
+    """Extract and parse the JSON plan, resilient to markdown fences and outer commentary."""
+    if not raw or not raw.strip():
+        raise ValueError("Empty response received from LLM")
+    match = re.search(r"\{[\s\S]*\}", raw)
+    cleaned = match.group(0) if match else raw.strip()
     data = json.loads(cleaned)
 
     # Validate required keys exist and have the right types
@@ -140,12 +144,13 @@ def _fallback_plan(query: str) -> QueryPlan:
 def plan_to_arxiv_query(plan: QueryPlan) -> str:
     """
     Converts a QueryPlan → arXiv boolean query string.
-
-    Example output:
-      ("RLHF" OR "reward modeling") AND (cat:cs.CL OR cat:cs.AI)
+    Limits to top 2 search terms and top 2 categories to prevent arXiv Lucene query complexity timeouts.
     """
-    term_parts = " OR ".join(f'"{t}"' for t in plan["search_terms"])
-    cat_parts  = " OR ".join(f"cat:{c}" for c in plan["arxiv_categories"])
+    terms = plan.get("search_terms", [])[:2]
+    cats = plan.get("arxiv_categories", [])[:2]
+
+    term_parts = " OR ".join(f'"{t}"' for t in terms)
+    cat_parts  = " OR ".join(f"cat:{c}" for c in cats)
 
     if term_parts and cat_parts:
         return f"({term_parts}) AND ({cat_parts})"
@@ -184,7 +189,7 @@ class QueryPlanner:
             raw = response.choices[0].message.content.strip()
             plan = _extract_plan_json(raw)
             logger.info(
-                "QueryPlanner: '%s' → cats=%s terms=%s intent=%s",
+                "QueryPlanner: '%s' -> cats=%s terms=%s intent=%s",
                 query[:60], plan["arxiv_categories"],
                 plan["search_terms"], plan["intent"],
             )

@@ -10,9 +10,10 @@ import {
   Quote,
   Check,
   Copy,
+  Bookmark,
 } from "lucide-react";
 
-export default function PaperCard({ paper, index }) {
+export default function PaperCard({ paper, index, isSaved = false, onToggleSave }) {
   const [expanded, setExpanded] = useState(false);
   const [copiedCitation, setCopiedCitation] = useState(false);
 
@@ -42,20 +43,38 @@ export default function PaperCard({ paper, index }) {
           </h3>
         </div>
 
-        {/* View on arXiv Link */}
-        {paper.url && (
-          <a
-            href={paper.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-400 hover:text-indigo-300
-                       bg-indigo-950/50 hover:bg-indigo-900/50 px-3 py-1.5 rounded-lg border border-indigo-800/40
-                       shrink-0 self-start transition-colors"
-          >
-            <span>View arXiv PDF</span>
-            <ExternalLink className="w-3.5 h-3.5" />
-          </a>
-        )}
+        {/* Actions: Bookmark & View on arXiv */}
+        <div className="flex items-center gap-2 shrink-0 self-start">
+          {onToggleSave && (
+            <button
+              type="button"
+              onClick={() => onToggleSave(paper)}
+              title={isSaved ? "Remove from saved papers" : "Save / Bookmark paper"}
+              aria-label={isSaved ? "Remove from saved papers" : "Save paper"}
+              className={`p-1.5 rounded-lg border transition-all cursor-pointer ${
+                isSaved
+                  ? "bg-amber-950/40 border-amber-500/40 text-amber-400 hover:bg-amber-900/50"
+                  : "bg-slate-800/60 border-slate-700/60 text-slate-400 hover:text-amber-400 hover:border-amber-500/30"
+              }`}
+            >
+              <Bookmark className={`w-4 h-4 ${isSaved ? "fill-amber-400 text-amber-400" : ""}`} />
+            </button>
+          )}
+
+          {paper.url && (
+            <a
+              href={paper.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-400 hover:text-indigo-300
+                         bg-indigo-950/50 hover:bg-indigo-900/50 px-3 py-1.5 rounded-lg border border-indigo-800/40
+                         shrink-0 transition-colors"
+            >
+              <span>View arXiv PDF</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+        </div>
       </div>
 
       {/* Metadata Row */}

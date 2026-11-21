@@ -1,64 +1,14 @@
 import asyncio
 import logging
 import uuid
-from typing import Optional
+from typing import Optional, Any
 from sqlalchemy.orm import Session
 
 from app.agent.research_graph import ResearchGraph, _summarize_with_cache
 
+from app.core.config import settings
+
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Concurrency guard: at most 3 simultaneous Groq requests.
-# Protects against 429 rate-limit bursts while still parallelising fully.
-# ---------------------------------------------------------------------------
-_GROQ_SEMAPHORE = asyncio.Semaphore(3)
-
-
-async def _summarize_with_cache(
-    paper: dict,
-    db: Optional[Session],
-) -> dict:
-    """
-    Returns a summary dict for one paper.
-
-    Priority order:
-      1. DB cache hit  → return immediately (no LLM call)
-      2. Async Groq call (bounded by _GROQ_SEMAPHORE)
-    """
-    # ── 1. Cache lookup ───────────────────────────────────────────────────
-    if db is not None:
-        try:
-            db_paper = PersistenceService.find_paper(
-                db,
-                url=paper.get("url", ""),
-                arxiv_id=paper.get("arxiv_id"),
-            )
-            if db_paper is not None:
-                cached = PersistenceService.get_cached_summary(
-                    db=db,
-                    paper_id=db_paper.id,
-                    model_name=settings.SUMMARY_MODEL_NAME,
-                    prompt_version=settings.SUMMARY_PROMPT_VERSION,
-                )
-                if cached is not None:
-                    logger.info(
-                        "Cache hit for '%s'", paper.get("title", "")[:40]
-                    )
-                    return {
-                        "tldr": cached.tldr,
-                        "key_contributions": cached.key_contributions,
-                        "methods": cached.methods,
-                        "results": cached.results,
-                        "why_it_matters": cached.why_it_matters,
-                        "citation": cached.citation,
-                    }
-        except Exception as exc:
-            logger.warning("DB cache lookup failed: %s", exc)
-
-    # ── 2. Async LLM call (rate-limited) ─────────────────────────────────
-    async with _GROQ_SEMAPHORE:
-        return await SummarizerService.summarize_async(paper)
 
 
 class ResearchAgent:
@@ -79,15 +29,17 @@ class ResearchAgent:
         query: str,
         max_results: int = 3,
         generate_pdf: bool = False,
+        generate_synthesis: bool = False,
         db: Optional[Session] = None,
         user_id: Optional[uuid.UUID] = None,
+        on_stage: Optional[Any] = None,
     ):
         """
         Executes the autonomous ResearchGraph:
           - Plan Query -> Ingest Papers -> Relevance Critic
           - Self-Correction retry loop if 0 papers or off-topic
           - Parallel LLM Summarization pool (asyncio.gather)
-          - Cross-Document Comparative Synthesis (Meta-Review)
+          - Cross-Document Comparative Synthesis (Meta-Review, optional)
           - Database Persistence & PDF Export
           - Immutable Execution Trace for Observability
         """
@@ -95,8 +47,10 @@ class ResearchAgent:
             raw_query=query,
             max_results=max_results,
             generate_pdf=generate_pdf,
+            generate_synthesis=generate_synthesis,
             db=db,
             user_id=user_id,
+            on_stage=on_stage,
         )
 
         return {
@@ -117,6 +71,7 @@ class ResearchAgent:
         query: str,
         max_results: int = 3,
         generate_pdf: bool = False,
+        generate_synthesis: bool = False,
         db: Optional[Session] = None,
         user_id: Optional[uuid.UUID] = None,
     ):
@@ -135,14 +90,14 @@ class ResearchAgent:
                     future = pool.submit(
                         asyncio.run,
                         ResearchAgent.run_async(
-                            query, max_results, generate_pdf, db, user_id
+                            query, max_results, generate_pdf, generate_synthesis, db, user_id
                         ),
                     )
                     return future.result()
             return loop.run_until_complete(
-                ResearchAgent.run_async(query, max_results, generate_pdf, db, user_id)
+                ResearchAgent.run_async(query, max_results, generate_pdf, generate_synthesis, db, user_id)
             )
         except RuntimeError:
             return asyncio.run(
-                ResearchAgent.run_async(query, max_results, generate_pdf, db, user_id)
+                ResearchAgent.run_async(query, max_results, generate_pdf, generate_synthesis, db, user_id)
             )

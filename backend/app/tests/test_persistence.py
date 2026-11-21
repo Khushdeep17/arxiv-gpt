@@ -7,7 +7,7 @@ from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.exc import IntegrityError
 
 from app.db.base import Base
-from app.models.db_models import User, Paper, Summary, Search, SearchPaper, Collection, CollectionPaper, SavedPaper
+from app.models.db_models import User, Paper, Summary, Search, SearchPaper, SavedPaper
 from app.services.persistence_service import PersistenceService
 from app.agent.research_agent import ResearchAgent
 from app.tests.db_test_utils import create_test_engine, safe_clean_test_tables, safe_teardown_test_db

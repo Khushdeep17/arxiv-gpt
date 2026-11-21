@@ -10,19 +10,20 @@ import jwt
 from app.db.session import get_db
 from app.models.db_models import User
 from app.core.security import decode_access_token
+from app.core.redis import is_token_blacklisted
 
 logger = logging.getLogger(__name__)
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
 
 
-def get_current_user(
+async def get_current_user(
     token: Optional[str] = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> User:
     """
     FastAPI dependency that extracts, verifies and retrieves the authenticated User.
-    Raises HTTP 401 if token is missing, expired, invalid, user is not found, or user is inactive.
+    Raises HTTP 401 if token is missing, expired, invalid, revoked, user is not found, or user is inactive.
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -51,6 +52,15 @@ def get_current_user(
         logger.warning(f"Unexpected token verification error: {exc}")
         raise credentials_exception
 
+    # Check for revoked / blacklisted token (logout / password change)
+    jti = payload.get("jti") or str(token)
+    if await is_token_blacklisted(jti):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     sub = payload.get("sub")
     if not sub:
         raise credentials_exception
@@ -78,17 +88,16 @@ def get_current_user(
     return user
 
 
-def get_optional_current_user(
+async def get_optional_current_user(
     token: Optional[str] = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> Optional[User]:
     """
     FastAPI dependency that returns the authenticated User if a valid Bearer token is provided.
     Returns None if no token is supplied (for guest access).
-    Raises HTTP 401 if a token IS supplied but is invalid, expired, or belongs to an inactive user.
+    Raises HTTP 401 if a token IS supplied but is invalid, expired, revoked, or belongs to an inactive user.
     """
     if not token or not token.strip():
         return None
 
-    return get_current_user(token=token, db=db)
-
+    return await get_current_user(token=token, db=db)

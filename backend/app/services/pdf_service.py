@@ -85,8 +85,18 @@ class PDFService:
         try:
             os.makedirs(output_dir, exist_ok=True)
 
-            safe_query = str(query).replace(" ", "_")
-            safe_query = "".join(ch for ch in safe_query if ch.isalnum() or ch in ("_", "-", "."))
+            clean_topic = str(query)
+            if " AND " in clean_topic or " OR " in clean_topic or "cat:" in clean_topic:
+                import re
+                clean_topic = re.sub(r'cat:[a-zA-Z\.\-]+', '', clean_topic)
+                clean_topic = re.sub(r'\b(AND|OR|NOT)\b', '', clean_topic)
+                clean_topic = clean_topic.replace('(', '').replace(')', '').replace('"', '').replace("'", "")
+                clean_topic = " ".join(clean_topic.split())
+            if not clean_topic.strip():
+                clean_topic = "research_report"
+
+            safe_query = clean_topic.strip().replace(" ", "_")
+            safe_query = "".join(ch for ch in safe_query if ch.isalnum() or ch in ("_", "-", "."))[:50]
             filename = os.path.join(
                 output_dir,
                 f"arxiv_gpt_{safe_query}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"

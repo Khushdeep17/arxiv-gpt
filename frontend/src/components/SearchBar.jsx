@@ -1,18 +1,41 @@
 import React, { useState } from "react";
-import { Search, SlidersHorizontal, FileText, Sparkles, Loader2 } from "lucide-react";
+import { Search, SlidersHorizontal, Loader2, Clock, Sparkles } from "lucide-react";
 
-const SUGGESTIONS = [
-  "Transformers",
-  "Reinforcement Learning",
-  "Self-Driving Cars",
-  "Quantum Computing",
-  "Diffusion Models",
+const RESEARCH_TOPIC_POOL = [
+  "Vision Transformers in Computer Vision",
+  "Self-Driving Vehicles and Sensor Fusion",
+  "Parameter-Efficient Fine-Tuning with LoRA",
+  "Retrieval-Augmented Generation (RAG) Architectures",
+  "Mixture of Experts (MoE) in Large Language Models",
+  "Diffusion Models for Generative Image Synthesis",
+  "Graph Neural Networks for Recommendation Systems",
+  "Reinforcement Learning from Human Feedback (RLHF)",
+  "Neural Radiance Fields and 3D Gaussian Splatting",
+  "State Space Models and Mamba Architectures",
+  "Distributed Training and Pipeline Parallelism",
+  "Zero-Knowledge Proofs in Decentralized Systems",
+  "Autonomous Robot Navigation and SLAM",
+  "Quantum Algorithms for Optimization Problems",
+  "Test-Time Compute and Reasoning in LLMs",
+  "Mechanistic Interpretability in Deep Networks",
 ];
 
-export default function SearchBar({ query, setQuery, onSearch, loading }) {
+export default function SearchBar({
+  query,
+  setQuery,
+  onSearch,
+  loading,
+  disabled = false,
+  disabledText = "",
+}) {
   const [maxResults, setMaxResults] = useState(3);
-  const [generatePdf, setGeneratePdf] = useState(true);
   const [validationError, setValidationError] = useState("");
+
+  // Pick 4 random distinct topics on mount
+  const [randomSuggestions] = useState(() => {
+    const shuffled = [...RESEARCH_TOPIC_POOL].sort(() => 0.5 - Math.random());
+    return shuffled.slice(0, 4);
+  });
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -21,13 +44,13 @@ export default function SearchBar({ query, setQuery, onSearch, loading }) {
       return;
     }
     setValidationError("");
-    onSearch({ query: query.trim(), maxResults, generatePdf });
+    onSearch({ query: query.trim(), maxResults });
   };
 
+  // Hard rule: Clicking suggestion only populates search input — never auto-submits
   const handleSuggestionClick = (topic) => {
     setQuery(topic);
     setValidationError("");
-    onSearch({ query: topic, maxResults, generatePdf });
   };
 
   return (
@@ -75,14 +98,15 @@ export default function SearchBar({ query, setQuery, onSearch, loading }) {
             <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
             Suggestions:
           </span>
-          {SUGGESTIONS.map((topic) => (
+          {randomSuggestions.map((topic) => (
             <button
               key={topic}
               type="button"
               disabled={loading}
               onClick={() => handleSuggestionClick(topic)}
+              title="Click to insert topic into search"
               className="text-xs font-medium px-2.5 py-1 rounded-full bg-dark-subtle text-dark-secondary
-                         hover:bg-indigo-950/70 hover:text-indigo-300 hover:border-indigo-800/60 border border-dark-border transition-colors disabled:opacity-50"
+                         hover:bg-indigo-950/70 hover:text-indigo-300 hover:border-indigo-800/60 border border-dark-border transition-colors disabled:opacity-50 cursor-pointer"
             >
               {topic}
             </button>
@@ -90,7 +114,7 @@ export default function SearchBar({ query, setQuery, onSearch, loading }) {
         </div>
 
         {/* Options & Controls */}
-        <div className="pt-3 border-t border-dark-border-subtle flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="pt-3 border-t border-dark-border-subtle flex items-center justify-between">
           {/* Max results slider */}
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-1.5 text-xs font-medium text-dark-secondary">
@@ -111,27 +135,12 @@ export default function SearchBar({ query, setQuery, onSearch, loading }) {
               {maxResults}
             </span>
           </div>
-
-          {/* PDF Checkbox */}
-          <label className="flex items-center gap-2.5 text-xs font-medium text-dark-secondary hover:text-dark-primary cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={generatePdf}
-              onChange={(e) => setGeneratePdf(e.target.checked)}
-              disabled={loading}
-              className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-dark-border bg-dark-inset accent-indigo-500"
-            />
-            <span className="flex items-center gap-1">
-              <FileText className="w-3.5 h-3.5 text-dark-muted" />
-              Generate Downloadable PDF Report
-            </span>
-          </label>
         </div>
 
         {/* Primary CTA */}
         <button
           type="submit"
-          disabled={loading}
+          disabled={loading || disabled}
           className="w-full flex items-center justify-center gap-2 py-3 px-6 rounded-xl font-semibold text-white
                      bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 disabled:bg-indigo-950/80 disabled:text-indigo-400/60
                      disabled:cursor-not-allowed shadow-md shadow-indigo-950/50 transition-colors text-base"
@@ -140,6 +149,11 @@ export default function SearchBar({ query, setQuery, onSearch, loading }) {
             <>
               <Loader2 className="w-5 h-5 animate-spin" />
               <span>Synthesizing Literature from arXiv…</span>
+            </>
+          ) : disabled ? (
+            <>
+              <Clock className="w-5 h-5 text-amber-400 animate-pulse" />
+              <span>{disabledText || "Rate Limit Cooldown Active"}</span>
             </>
           ) : (
             <>

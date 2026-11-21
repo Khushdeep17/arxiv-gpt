@@ -509,14 +509,13 @@ class TestAuth(unittest.TestCase):
         self.assertEqual(len(data["papers"]), 1)
         self.assertEqual(data["query"], "guest unauthenticated search")
 
-        # Verify search in DB has user_id = NULL
+        # Verify guest mode leaves zero database traces (100% ephemeral/anonymous privacy)
         session = self.TestSession()
         try:
             search_record = session.scalar(
                 select(Search).where(Search.query == "guest unauthenticated search")
             )
-            self.assertIsNotNone(search_record)
-            self.assertIsNone(search_record.user_id)
+            self.assertIsNone(search_record)
         finally:
             session.close()
 
