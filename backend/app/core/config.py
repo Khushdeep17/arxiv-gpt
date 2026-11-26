@@ -2,14 +2,11 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Robust .env discovery: checks repository root or backend directory if running from subfolder
-_repo_env = Path(__file__).resolve().parent.parent.parent / ".env"
-_backend_env = Path(__file__).resolve().parent.parent / ".env"
+# Single canonical .env at repository root (used consistently by local dev & Docker Compose)
+_root_env = Path(__file__).resolve().parent.parent.parent.parent / ".env"
 
-if _repo_env.is_file():
-    load_dotenv(dotenv_path=_repo_env)
-elif _backend_env.is_file():
-    load_dotenv(dotenv_path=_backend_env)
+if _root_env.is_file():
+    load_dotenv(dotenv_path=_root_env)
 else:
     load_dotenv()
 
@@ -120,10 +117,9 @@ class Settings:
     GROQ_API_KEY: str | None = os.getenv("GROQ_API_KEY")
     DATABASE_URL: str = normalize_database_url(os.getenv("DATABASE_URL"))
     SUMMARY_MODEL_NAME: str = os.getenv("SUMMARY_MODEL_NAME", "openai/gpt-oss-120b")
-    SUMMARY_PROMPT_VERSION: str = os.getenv("SUMMARY_PROMPT_VERSION", "v1.0")
+    SUMMARY_PROMPT_VERSION: str = os.getenv("SUMMARY_PROMPT_VERSION", "v2.0")
     SYNTHESIS_MODEL_NAME: str = os.getenv("SYNTHESIS_MODEL_NAME", "openai/gpt-oss-120b")
     PLANNER_MODEL_NAME: str = os.getenv("PLANNER_MODEL_NAME", "qwen/qwen3.8-27b")
-    CHAT_MODEL_NAME: str = os.getenv("CHAT_MODEL_NAME", "openai/gpt-oss-120b")
     MAX_CONCURRENT_LLM_CALLS: int = parse_int_env("MAX_CONCURRENT_LLM_CALLS", 10)
 
     # Authentication & JWT configuration
@@ -134,6 +130,13 @@ class Settings:
     # Deployment & CORS configuration
     RENDER: bool = is_render_environment()
     CORS_ORIGINS: list[str] = parse_cors_origins(os.getenv("CORS_ORIGINS"))
+
+    # AWS S3 Persistent Storage (Optional — additive, never a hard dependency)
+    AWS_ACCESS_KEY_ID: str | None = os.getenv("AWS_ACCESS_KEY_ID")
+    AWS_SECRET_ACCESS_KEY: str | None = os.getenv("AWS_SECRET_ACCESS_KEY")
+    AWS_REGION: str = os.getenv("AWS_REGION", "us-east-1")
+    S3_BUCKET_NAME: str | None = os.getenv("S3_BUCKET_NAME")
+    S3_PRESIGN_EXPIRY: int = parse_int_env("S3_PRESIGN_EXPIRY", 3600)
 
     # Redis & Distributed Caching
     REDIS_URL: str | None = os.getenv("REDIS_URL")

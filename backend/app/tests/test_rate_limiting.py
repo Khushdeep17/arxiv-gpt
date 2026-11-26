@@ -1,4 +1,6 @@
+import asyncio
 import os
+import time
 import unittest
 import uuid
 from unittest.mock import patch, AsyncMock
@@ -15,6 +17,18 @@ from app.main import app as fastapi_app
 from app.core.security import create_access_token, hash_password
 from app.services.job_service import JobService
 from app.tests.db_test_utils import create_test_engine
+
+
+def _run(coro):
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
 
 
 class TestEndpointRateLimiting(unittest.TestCase):
@@ -114,6 +128,82 @@ class TestEndpointRateLimiting(unittest.TestCase):
         # But calling /history works normally (200 OK) because limits are endpoint-isolated
         hist_res = self.client.get("/history", headers=headers)
         self.assertEqual(hist_res.status_code, 200)
+
+    def test_03_global_middleware_429_includes_cors_and_proxy_ip_headers(self):
+        """Global middleware 429 must include CORS headers and isolate clients via X-Forwarded-For."""
+        from app.core.config import settings
+
+        ip_a = f"198.51.100.{uuid.uuid4().hex[:6]}"
+        ip_b = f"198.51.100.{uuid.uuid4().hex[:6]}"
+        base_headers = {
+            "Origin": "http://localhost:3000",
+            "X-Test-Enforce-Rate-Limit": "1",
+        }
+
+        with patch.object(settings, "RATE_LIMIT_ANON_PER_MINUTE", 2):
+            for _ in range(2):
+                ok_res = self.client.get("/auth/me", headers={**base_headers, "X-Forwarded-For": ip_a})
+                self.assertNotEqual(ok_res.status_code, 429)
+
+            blocked_res = self.client.get("/auth/me", headers={**base_headers, "X-Forwarded-For": ip_a})
+            self.assertEqual(blocked_res.status_code, 429)
+            self.assertEqual(blocked_res.headers.get("access-control-allow-origin"), "http://localhost:3000")
+            self.assertIn("Retry-After", blocked_res.headers.get("access-control-expose-headers", ""))
+            self.assertIn("x-request-id", {k.lower() for k in blocked_res.headers.keys()})
+
+            # Different forwarded client IP behind reverse proxy stays unaffected
+            other_res = self.client.get("/auth/me", headers={**base_headers, "X-Forwarded-For": ip_b})
+            self.assertNotEqual(other_res.status_code, 429)
+
+    def test_04_rejected_requests_do_not_consume_window_quota(self):
+        """Blocked 429 retries must not append timestamps or prolong the sliding-window block."""
+        from app.core.redis import check_rate_limit, _in_memory_rate_limits
+
+        async def _verify():
+            ident = f"quota_{uuid.uuid4().hex[:8]}"
+            with patch("app.core.redis.get_redis_client", return_value=None):
+                ok1, rem1, _ = await check_rate_limit(ident, limit=2, window_seconds=1)
+                ok2, rem2, _ = await check_rate_limit(ident, limit=2, window_seconds=1)
+                self.assertTrue(ok1)
+                self.assertTrue(ok2)
+                self.assertEqual(rem1, 1)
+                self.assertEqual(rem2, 0)
+
+                for _ in range(5):
+                    blocked, rem_b, retry = await check_rate_limit(ident, limit=2, window_seconds=1)
+                    self.assertFalse(blocked)
+                    self.assertEqual(rem_b, 0)
+                    self.assertGreaterEqual(retry, 1)
+
+                self.assertEqual(len(_in_memory_rate_limits[f"rate:{ident}"]), 2)
+                await asyncio.sleep(1.05)
+
+                ok_after, _, _ = await check_rate_limit(ident, limit=2, window_seconds=1)
+                self.assertTrue(ok_after)
+
+        _run(_verify())
+
+    def test_05_redis_rate_limiter_removes_rejected_member(self):
+        """Redis path must zrem blocked request member so retries never extend lockout."""
+        from unittest.mock import MagicMock
+        from app.core.redis import check_rate_limit
+
+        mock_pipe = MagicMock()
+        mock_pipe.execute = AsyncMock(return_value=[0, 1, 4, True])
+        mock_client = MagicMock()
+        mock_client.pipeline.return_value = mock_pipe
+        mock_client.zrem = AsyncMock(return_value=1)
+        mock_client.zrange = AsyncMock(return_value=[("oldest", time.time() - 10)])
+
+        async def _verify():
+            with patch("app.core.redis.get_redis_client", return_value=mock_client):
+                allowed, rem, retry = await check_rate_limit("redis_user", limit=3, window_seconds=60)
+                self.assertFalse(allowed)
+                self.assertEqual(rem, 0)
+                self.assertGreaterEqual(retry, 49)
+                mock_client.zrem.assert_awaited_once()
+
+        _run(_verify())
 
 
 if __name__ == "__main__":

@@ -18,10 +18,10 @@
   --border-default: #26334D;
   --border-focus: #6366F1;
 
-  /* Typography */
+  /* Typography (WCAG 2.2 AA contrast-checked against #151C2C card & #0B0F19 canvas) */
   --text-primary: #F8FAFC;
   --text-secondary: #94A3B8;
-  --text-muted: #64748B;
+  --text-muted: #8D9DB6;
 
   /* Accents */
   --accent-primary: #6366F1;

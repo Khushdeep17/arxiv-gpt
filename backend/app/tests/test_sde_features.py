@@ -78,7 +78,12 @@ class TestSDEFeatures(unittest.TestCase):
         with patch.object(JobService, "_execute_job", new_callable=AsyncMock):
             res = self.client.post(
                 "/api/v1/research/jobs",
-                json={"query": "quantum computing algorithms", "max_results": 2},
+                json={
+                    "query": "quantum computing algorithms",
+                    "max_results": 2,
+                    "sort_by": "latest",
+                    "date_range": "1y",
+                },
             )
             self.assertEqual(res.status_code, 202)
             data = res.json()
@@ -86,6 +91,41 @@ class TestSDEFeatures(unittest.TestCase):
             self.assertEqual(data["status"], "PENDING")
             self.assertIn("stream_url", data)
             self.assertIn("poll_url", data)
+
+            job_id = data["job_id"]
+            job_state = JobService._jobs.get(job_id)
+            self.assertIsNotNone(job_state)
+            self.assertEqual(job_state["sort_by"], "latest")
+            self.assertEqual(job_state["date_range"], "1y")
+
+    def test_compute_query_hash_distinct_for_filters(self):
+        from app.services.job_service import compute_query_hash
+        h_default = compute_query_hash("transformer", 3, False, "relevance", "all")
+        h_latest = compute_query_hash("transformer", 3, False, "latest", "all")
+        h_1y = compute_query_hash("transformer", 3, False, "relevance", "1y")
+        h_pdf = compute_query_hash("transformer", 3, False, "relevance", "all", generate_pdf=True)
+        self.assertNotEqual(h_default, h_latest)
+        self.assertNotEqual(h_default, h_1y)
+        self.assertNotEqual(h_latest, h_1y)
+        self.assertNotEqual(h_default, h_pdf)
+
+    def test_job_service_prunes_oldest_completed_jobs(self):
+        original_jobs = dict(JobService._jobs)
+        original_cap = JobService._MAX_IN_MEMORY_JOBS
+        try:
+            JobService._jobs.clear()
+            JobService._MAX_IN_MEMORY_JOBS = 2
+            JobService._jobs["old-done"] = {"status": "COMPLETED", "updated_at": 10.0}
+            JobService._jobs["new-done"] = {"status": "COMPLETED", "updated_at": 20.0}
+            JobService._jobs["running-1"] = {"status": "RUNNING", "updated_at": 30.0}
+            JobService._prune_in_memory_jobs()
+            self.assertNotIn("old-done", JobService._jobs)
+            self.assertIn("new-done", JobService._jobs)
+            self.assertIn("running-1", JobService._jobs)
+        finally:
+            JobService._jobs.clear()
+            JobService._jobs.update(original_jobs)
+            JobService._MAX_IN_MEMORY_JOBS = original_cap
 
     def test_submit_research_job_short_query_returns_400(self):
         """Validates query length constraint on job submission."""
@@ -204,7 +244,7 @@ class TestSDEFeatures(unittest.TestCase):
         self.assertIn("revoked", me_after_logout.json()["detail"].lower())
 
     def test_account_profile_update(self):
-        """Tests PATCH /auth/profile updating full_name and avatar_url."""
+        """Tests PATCH /auth/profile updating full_name cleanly."""
         db = self.TestSession()
         user = db_models.User(
             email="profile_update@example.com",
@@ -220,16 +260,13 @@ class TestSDEFeatures(unittest.TestCase):
         headers = {"Authorization": f"Bearer {token}"}
         res = self.client.patch(
             "/auth/profile",
-            json={
-                "full_name": "New Khushdeep",
-                "avatar_url": "https://api.dicebear.com/7.x/bottts/svg?seed=Khush",
-            },
+            json={"full_name": "New Khushdeep"},
             headers=headers,
         )
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["full_name"], "New Khushdeep")
-        self.assertEqual(data["avatar_url"], "https://api.dicebear.com/7.x/bottts/svg?seed=Khush")
+        self.assertNotIn("avatar_url", data)
 
     def test_password_change_revokes_old_session(self):
         """Verifies password change updates hash and invalidates old token."""
@@ -262,7 +299,7 @@ class TestSDEFeatures(unittest.TestCase):
         self.assertEqual(new_req.status_code, 200)
 
     def test_delete_account_lifecycle(self):
-        """Tests DELETE /auth/account cascades user removal."""
+        """Tests DELETE /auth/account cascades user removal AND search history cleanup."""
         db = self.TestSession()
         user = db_models.User(
             email="delete_me@example.com",
@@ -271,12 +308,29 @@ class TestSDEFeatures(unittest.TestCase):
         db.add(user)
         db.commit()
         db.refresh(user)
-        token = create_access_token(str(user.id))
+        user_id = user.id
+
+        # Attach a Search history row to verify CASCADE deletion (no orphaned rows left)
+        search = db_models.Search(user_id=user_id, query="cascade cleanup query", max_results=2)
+        db.add(search)
+        db.commit()
+        token = create_access_token(str(user_id))
         db.close()
 
         headers = {"Authorization": f"Bearer {token}"}
         del_res = self.client.delete("/auth/account", headers=headers)
         self.assertEqual(del_res.status_code, 204)
+
+        # Verify search rows owned by deleted user were cascade-deleted cleanly
+        verify_db = self.TestSession()
+        try:
+            from sqlalchemy import select
+            remaining_searches = verify_db.scalars(
+                select(db_models.Search).where(db_models.Search.query == "cascade cleanup query")
+            ).all()
+            self.assertEqual(remaining_searches, [])
+        finally:
+            verify_db.close()
 
         # Verify login now fails
         login_res = self.client.post(
@@ -370,3 +424,126 @@ class TestSDEFeatures(unittest.TestCase):
             self.assertEqual(result_state["enriched_papers"][1]["summary"]["key_contributions"], [])
 
         _run(run_resilience_test())
+
+    def test_summarizer_retries_on_transient_rate_limit_and_recovers(self):
+        from types import SimpleNamespace
+        from app.services.summarizer_service import SummarizerService
+
+        class MockMsg:
+            content = '{"tldr": "Recovered after retry", "key_contributions": ["C1"], "methods": ["M1"], "results": ["R1"], "why_it_matters": "W1", "citation": "Doe, 2025"}'
+
+        class MockChoice:
+            message = MockMsg()
+
+        calls = []
+
+        async def mock_create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError("Error code: 429 - rate_limit_exceeded. Please try again in 1.2s")
+            return SimpleNamespace(choices=[MockChoice()])
+
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=mock_create))
+        )
+        paper = {
+            "title": "Resilient Summary Paper",
+            "authors": ["Jane Doe"],
+            "published": "2025-01-01",
+            "summary": "Abstract text for retry test.",
+        }
+
+        with patch("app.services.summarizer_service._get_async_client", return_value=fake_client), patch(
+            "app.services.summarizer_service.asyncio.sleep", new_callable=AsyncMock
+        ):
+            res = _run(SummarizerService.summarize_async(paper))
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res["tldr"], "Recovered after retry")
+        self.assertEqual(res["key_contributions"], ["C1"])
+
+    def test_job_service_rotates_seen_papers_instead_of_freezing_stale_search(self):
+        async def _test():
+            batch1_state = {
+                "raw_query": "Neural Radiance Fields",
+                "current_search_query": '("NeRF") AND (cat:cs.CV)',
+                "enriched_papers": [
+                    {"title": "NeRF 1", "url": "https://arxiv.org/pdf/2211.12853v2", "summary": {"tldr": "T1"}}
+                ],
+                "synthesis": None,
+                "pdf_filename": None,
+                "search_id": None,
+                "execution_trace": [],
+            }
+            batch2_state = {
+                "raw_query": "Neural Radiance Fields",
+                "current_search_query": '("NeRF") AND (cat:cs.CV)',
+                "enriched_papers": [
+                    {"title": "NeRF 2", "url": "https://arxiv.org/pdf/2308.04079v1", "summary": {"tldr": "T2"}}
+                ],
+                "synthesis": None,
+                "pdf_filename": None,
+                "search_id": None,
+                "execution_trace": [],
+            }
+
+            with patch.object(JobService, "update_job", new_callable=AsyncMock), patch(
+                "app.services.job_service.ResearchGraph.run",
+                new_callable=AsyncMock,
+                side_effect=[batch1_state, batch2_state],
+            ) as mock_run, patch("app.services.job_service.asyncio.sleep", new_callable=AsyncMock):
+                await JobService._execute_job(
+                    job_id=f"job-{uuid.uuid4().hex[:8]}",
+                    query="Neural Radiance Fields rotation test",
+                    max_results=1,
+                    generate_pdf=False,
+                    generate_synthesis=False,
+                )
+                await JobService._execute_job(
+                    job_id=f"job-{uuid.uuid4().hex[:8]}",
+                    query="Neural Radiance Fields rotation test",
+                    max_results=1,
+                    generate_pdf=False,
+                    generate_synthesis=False,
+                )
+
+                self.assertEqual(mock_run.call_count, 2)
+                second_call_kwargs = mock_run.call_args_list[1].kwargs
+                self.assertTrue(second_call_kwargs["diversify"])
+                self.assertIn("https://arxiv.org/pdf/2211.12853v2", second_call_kwargs["exclude_urls"])
+
+        _run(_test())
+
+    def test_sse_fallback_omits_internal_user_id(self):
+        """SSE initial snapshot fallback must never expose internal user_id."""
+        import json
+
+        job_id = f"sse-{uuid.uuid4().hex[:8]}"
+        JobService._jobs[job_id] = {
+            "job_id": job_id,
+            "user_id": str(uuid.uuid4()),
+            "status": "COMPLETED",
+            "stage": "COMPLETE",
+            "progress": 100,
+            "message": "Done",
+            "result": {"papers": []},
+            "error": None,
+            "updated_at": 1234.5,
+        }
+
+        async def _collect():
+            chunks = []
+            async for chunk in JobService.stream_job_events(job_id):
+                chunks.append(chunk)
+            return chunks
+
+        try:
+            chunks = _run(_collect())
+            self.assertEqual(len(chunks), 1)
+            payload_line = [line for line in chunks[0].splitlines() if line.startswith("data: ")][0]
+            data = json.loads(payload_line[len("data: "):])
+            self.assertNotIn("user_id", data)
+            self.assertEqual(data["job_id"], job_id)
+            self.assertEqual(data["status"], "COMPLETED")
+        finally:
+            JobService._jobs.pop(job_id, None)

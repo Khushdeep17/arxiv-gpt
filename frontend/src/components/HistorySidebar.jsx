@@ -12,11 +12,58 @@ import {
   Check,
   X,
 } from "lucide-react";
-import { downloadPdfUrl, downloadPdfBlob } from "../services/api";
+import { downloadPdfBlob } from "../services/api";
+
+function parseUtcTimestamp(rawTimestamp) {
+  if (!rawTimestamp) return null;
+  const str = String(rawTimestamp).trim();
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(str) && !/[Zz]|[+-]\d{2}:?\d{2}$/.test(str)
+      ? `${str.replace(" ", "T")}Z`
+      : str;
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatLocalTimestamp(rawTimestamp) {
+  if (!rawTimestamp) return "Recent";
+  const date = parseUtcTimestamp(rawTimestamp);
+  if (!date) return String(rawTimestamp);
+
+  const now = new Date();
+  const isSameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const isYesterday =
+    date.getFullYear() === yesterday.getFullYear() &&
+    date.getMonth() === yesterday.getMonth() &&
+    date.getDate() === yesterday.getDate();
+
+  const timeStr = date.toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+
+  if (isSameDay) return `Today, ${timeStr}`;
+  if (isYesterday) return `Yesterday, ${timeStr}`;
+
+  const dateStr = date.toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    ...(date.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}),
+  });
+  return `${dateStr}, ${timeStr}`;
+}
 
 export default function HistorySidebar({
   history,
   isAuthenticated = false,
+  activeSearchId = null,
   setPapers,
   setPdfFilename,
   setQuery,
@@ -28,6 +75,7 @@ export default function HistorySidebar({
   onNewResearch,
   onUpdateItem,
   onDeleteItem,
+  onDownloadError,
 }) {
   const [activeMenuId, setActiveMenuId] = useState(null);
   const [editingId, setEditingId] = useState(null);
@@ -78,25 +126,6 @@ export default function HistorySidebar({
     if (Array.isArray(entry.papers)) {
       setPapers(entry.papers);
       setPdfFilename(entry.pdfFilename || null);
-    } else if (typeof entry.result === "string") {
-      if (
-        entry.result.includes("No papers found") ||
-        entry.result.includes("Unable to process")
-      ) {
-        setPapers([]);
-        setPdfFilename(null);
-      } else {
-        const paperList = entry.result
-          .split("--------------------------------------------------")
-          .filter((p) => p.trim())
-          .map((p, idx) => ({
-            id: idx + 1,
-            title: p.trim().split("\n")[0] || "Untitled Paper",
-            summary: { tldr: p.trim() },
-          }));
-        setPapers(paperList);
-        setPdfFilename(entry.pdfFilename || null);
-      }
     } else {
       setPapers([]);
       setPdfFilename(null);
@@ -177,15 +206,10 @@ export default function HistorySidebar({
         <button
           type="button"
           onClick={handleNewResearchClick}
-          className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border border-dark-border bg-dark-card hover:bg-dark-card-hover hover:border-indigo-500/40 text-xs font-semibold text-dark-primary transition-all shadow-xs cursor-pointer group"
+          className="w-full min-h-[40px] flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-dark-border bg-dark-card hover:bg-dark-card-hover hover:border-indigo-500/40 text-xs font-semibold text-dark-primary transition-all shadow-sm cursor-pointer group focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
         >
-          <div className="flex items-center gap-2">
-            <Plus className="w-4 h-4 text-indigo-400 group-hover:rotate-90 transition-transform" />
-            <span>New Research</span>
-          </div>
-          <span className="text-[10px] text-dark-muted px-1.5 py-0.5 rounded bg-dark-subtle border border-dark-border">
-            Clear
-          </span>
+          <Plus className="w-4 h-4 text-indigo-400 group-hover:rotate-90 transition-transform" />
+          <span>New Research</span>
         </button>
       </div>
 
@@ -235,13 +259,24 @@ export default function HistorySidebar({
               history.map((entry, idx) => {
                 const isEditing = editingId === entry.id;
                 const isMenuOpen = activeMenuId === entry.id;
+                const isActive = Boolean(activeSearchId && entry.id === activeSearchId);
 
                 return (
                   <div
                     key={entry.id || idx}
-                    className={`group relative rounded-xl border transition-all p-3 cursor-pointer shadow-xs ${
-                      entry.isPinned
-                        ? "bg-slate-900/80 border-indigo-500/40 hover:border-indigo-500/70"
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (!isEditing && (e.key === "Enter" || e.key === " ")) {
+                        e.preventDefault();
+                        handleHistoryClick(entry);
+                      }
+                    }}
+                    className={`group relative rounded-xl border transition-all p-3 cursor-pointer shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                      isActive
+                        ? "bg-indigo-950/40 border-indigo-500/70"
+                        : entry.isPinned
+                        ? "bg-dark-card border-indigo-500/40 hover:border-indigo-500/70"
                         : "border-dark-border-subtle bg-dark-card hover:bg-dark-card-hover hover:border-dark-border"
                     }`}
                     onClick={() => handleHistoryClick(entry)}
@@ -262,22 +297,25 @@ export default function HistorySidebar({
                           if (e.key === "Enter") handleSaveRename(e, entry);
                           if (e.key === "Escape") handleCancelRename(e);
                         }}
-                        className="flex-1 bg-slate-950 border border-indigo-500/60 rounded-lg px-2 py-1 text-xs text-white focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
+                        className="flex-1 bg-dark-inset border border-indigo-500/60 rounded-lg px-2 py-1.5 text-xs text-dark-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                         placeholder="Search title..."
+                        aria-label="Rename research item"
                       />
                       <button
                         type="button"
                         onClick={(e) => handleSaveRename(e, entry)}
-                        className="p-1 rounded-md text-emerald-400 hover:bg-emerald-950/40"
+                        className="min-h-[32px] min-w-[32px] flex items-center justify-center p-1.5 rounded-md text-emerald-400 hover:bg-emerald-950/40 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                         title="Save rename"
+                        aria-label="Save rename"
                       >
                         <Check className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={handleCancelRename}
-                        className="p-1 rounded-md text-slate-400 hover:text-slate-200 hover:bg-slate-800"
+                        className="min-h-[32px] min-w-[32px] flex items-center justify-center p-1.5 rounded-md text-dark-secondary hover:text-dark-primary hover:bg-dark-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                         title="Cancel"
+                        aria-label="Cancel rename"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -288,7 +326,7 @@ export default function HistorySidebar({
                         {entry.isPinned && (
                           <Pin className="w-3.5 h-3.5 text-indigo-400 fill-indigo-400 shrink-0 mt-0.5" />
                         )}
-                        <span className="text-xs font-semibold text-dark-primary line-clamp-2 group-hover:text-indigo-400 transition-colors">
+                        <span className="text-xs font-semibold text-dark-primary line-clamp-2 group-hover:text-indigo-300 transition-colors break-words">
                           {entry.title || entry.query}
                         </span>
                       </div>
@@ -301,13 +339,14 @@ export default function HistorySidebar({
                             e.stopPropagation();
                             setActiveMenuId(isMenuOpen ? null : entry.id);
                           }}
-                          className={`p-1 rounded-md transition-all ${
+                          className={`min-h-[32px] min-w-[32px] flex items-center justify-center p-1.5 rounded-lg transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                             isMenuOpen
-                              ? "text-indigo-300 bg-slate-800"
-                              : "text-dark-muted hover:text-dark-primary hover:bg-dark-subtle opacity-70 group-hover:opacity-100"
+                              ? "text-indigo-300 bg-dark-subtle"
+                              : "text-dark-muted hover:text-dark-primary hover:bg-dark-subtle opacity-80 group-hover:opacity-100"
                           }`}
                           title="More options"
                           aria-label="More options"
+                          aria-expanded={isMenuOpen}
                         >
                           <MoreVertical className="w-3.5 h-3.5" />
                         </button>
@@ -317,15 +356,15 @@ export default function HistorySidebar({
                           <div
                             ref={menuRef}
                             onClick={(e) => e.stopPropagation()}
-                            className="absolute right-0 top-6 z-50 w-36 bg-slate-900 border border-slate-700/80 rounded-xl shadow-2xl p-1 text-xs backdrop-blur-md animate-fade-in text-slate-200"
+                            className="absolute right-0 top-8 z-50 w-36 bg-dark-sidebar border border-dark-border rounded-xl shadow-2xl p-1 text-xs backdrop-blur-md animate-fadeIn text-dark-primary"
                           >
                             {/* Pin / Unpin */}
                             <button
                               type="button"
                               onClick={(e) => handleTogglePin(e, entry)}
-                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800/80 hover:text-white transition-colors text-left"
+                              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-dark-subtle hover:text-dark-primary transition-colors text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                             >
-                              <Pin className={`w-3.5 h-3.5 ${entry.isPinned ? "text-indigo-400 fill-indigo-400" : "text-slate-400"}`} />
+                              <Pin className={`w-3.5 h-3.5 ${entry.isPinned ? "text-indigo-400 fill-indigo-400" : "text-dark-secondary"}`} />
                               <span>{entry.isPinned ? "Unpin" : "Pin to top"}</span>
                             </button>
 
@@ -333,19 +372,19 @@ export default function HistorySidebar({
                             <button
                               type="button"
                               onClick={(e) => handleStartRename(e, entry)}
-                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800/80 hover:text-white transition-colors text-left"
+                              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-dark-subtle hover:text-dark-primary transition-colors text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                             >
-                              <Pencil className="w-3.5 h-3.5 text-slate-400" />
+                              <Pencil className="w-3.5 h-3.5 text-dark-secondary" />
                               <span>Rename</span>
                             </button>
 
-                            <div className="my-1 border-t border-slate-800" />
+                            <div className="my-1 border-t border-dark-border-subtle" />
 
                             {/* Delete */}
                             <button
                               type="button"
                               onClick={(e) => handleDelete(e, entry)}
-                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-rose-950/50 text-rose-400 hover:text-rose-300 transition-colors text-left"
+                              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-rose-950/50 text-rose-400 hover:text-rose-300 transition-colors text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                             >
                               <Trash2 className="w-3.5 h-3.5 text-rose-400" />
                               <span>Delete</span>
@@ -359,23 +398,27 @@ export default function HistorySidebar({
 
                 {/* Bottom Row: Timestamp & PDF Download */}
                 <div className="flex items-center justify-between text-[11px] text-dark-muted pt-1">
-                  <span>{entry.timestamp || "Recent"}</span>
+                  <span title={parseUtcTimestamp(entry.timestamp)?.toLocaleString() || ""}>
+                    {formatLocalTimestamp(entry.timestamp)}
+                  </span>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1">
                     {entry.pdfFilename && (
                       <button
                         type="button"
-                        onClick={(e) => {
+                        onClick={async (e) => {
                           e.stopPropagation();
                           try {
-                            downloadPdfBlob(entry.pdfFilename, entry.title || entry.query);
+                            await downloadPdfBlob(entry.pdfFilename, entry.title || entry.query);
                           } catch (err) {
                             console.error("PDF download failed:", err);
-                            window.open(downloadPdfUrl(entry.pdfFilename), "_blank");
+                            if (onDownloadError) {
+                              onDownloadError("Could not download PDF report. Open this session and recompile if needed.");
+                            }
                           }
                         }}
-                        title="Download generated PDF report"
-                        className="p-1 rounded text-dark-muted hover:text-indigo-400 hover:bg-indigo-950/50 transition-colors cursor-pointer"
+                        title="Download summary PDF"
+                        className="min-h-[32px] min-w-[32px] flex items-center justify-center p-1.5 rounded-lg text-dark-muted hover:text-indigo-400 hover:bg-indigo-950/50 transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                         aria-label={`Download PDF report for ${entry.query}`}
                       >
                         <FileDown className="w-3.5 h-3.5" />

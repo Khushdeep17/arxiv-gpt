@@ -43,10 +43,15 @@ Thumbs.db
 *.tar
 *.gz
 
-# Testing
+# Testing & Static Analysis
 .coverage
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.eslintcache
 htmlcov/
+*.bak
+*.orig
 
 # Mac
 .AppleDouble

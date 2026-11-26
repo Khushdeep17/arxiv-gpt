@@ -125,7 +125,6 @@ def get_me(current_user: User = Depends(get_current_user), db: Session = Depends
         id=current_user.id,
         email=current_user.email,
         full_name=current_user.full_name,
-        avatar_url=current_user.avatar_url,
         is_active=current_user.is_active,
         created_at=current_user.created_at,
         total_searches=total_searches,
@@ -140,12 +139,10 @@ def update_profile(
     db: Session = Depends(get_db),
 ):
     """
-    Updates mutable account settings: full_name and avatar_url.
+    Updates mutable account settings: full_name.
     """
     if payload.full_name is not None:
         current_user.full_name = payload.full_name.strip() or None
-    if payload.avatar_url is not None:
-        current_user.avatar_url = payload.avatar_url.strip() or None
 
     db.add(current_user)
     db.commit()
@@ -162,7 +159,6 @@ def update_profile(
         id=current_user.id,
         email=current_user.email,
         full_name=current_user.full_name,
-        avatar_url=current_user.avatar_url,
         is_active=current_user.is_active,
         created_at=current_user.created_at,
         total_searches=total_searches,

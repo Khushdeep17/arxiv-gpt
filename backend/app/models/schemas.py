@@ -27,14 +27,53 @@ class Paper(BaseModel):
     category: str
     url: str
     summary: Summary
+    abstract: Optional[str] = None
+    analysis_source: Optional[str] = None
 
 
 class SearchRequest(BaseModel):
     query: str
     max_results: int = 3
-    sort_by: str = "recent"
+    sort_by: str = "relevance"
+    date_range: str = "all"
+    analysis_mode: str = "abstract"
     generate_pdf: bool = False
     generate_synthesis: bool = False
+
+    @field_validator("analysis_mode", mode="before")
+    @classmethod
+    def normalize_analysis_mode(cls, v: Any) -> str:
+        if isinstance(v, str):
+            clean = v.strip().lower()
+            if clean in ("full", "deep", "pdf", "full_pdf", "deep_read"):
+                return "full"
+        return "abstract"
+
+    @field_validator("sort_by", mode="before")
+    @classmethod
+    def normalize_sort_by(cls, v: Any) -> str:
+        if isinstance(v, str):
+            clean = v.strip().lower()
+            if clean in ("latest", "recent", "submitteddate", "submitted_date", "date"):
+                return "latest"
+            return "relevance"
+        return "relevance"
+
+    @field_validator("date_range", mode="before")
+    @classmethod
+    def normalize_date_range(cls, v: Any) -> str:
+        if isinstance(v, str):
+            clean = v.strip().lower()
+            if clean in ("30d", "1m", "past_30_days", "past_month", "1_month"):
+                return "30d"
+            if clean in ("6m", "180d", "past_6_months", "6_months"):
+                return "6m"
+            if clean in ("1y", "past_1_year", "past_year", "1_year"):
+                return "1y"
+            if clean in ("3y", "past_3_years", "3_years"):
+                return "3y"
+            return "all"
+        return "all"
 
 
 class Synthesis(BaseModel):
@@ -67,13 +106,28 @@ class GeneratePdfResponse(BaseModel):
     pdf_filename: str
 
 
+class DeepDiveRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=512)
+    url: str = Field(..., min_length=8, max_length=1024)
+    authors: List[str] = Field(default_factory=list)
+    published: Optional[str] = None
+    category: Optional[str] = None
+    abstract: Optional[str] = None
+
+
+class DeepDiveResponse(BaseModel):
+    summary: Summary
+    analysis_source: str = "full_pdf"
+    cached: bool = False
+
+
 class SearchResponse(BaseModel):
-    search_id: Optional[uuid.UUID] = None  # Phase 5: Session identifier for conversational memory
+    search_id: Optional[uuid.UUID] = None  # Session identifier for conversational history
     papers: List[Paper]
     query: str
-    optimized_query: Optional[str] = None   # Phase 2: LLM-planned arXiv query string
-    synthesis: Optional[Synthesis] = None   # Phase 3: Cross-document comparative meta-synthesis
-    execution_trace: Optional[List[dict]] = None  # Phase 4: State Machine execution trace
+    optimized_query: Optional[str] = None   # LLM-planned arXiv query string
+    synthesis: Optional[Synthesis] = None   # Cross-document comparative meta-synthesis
+    execution_trace: Optional[List[dict]] = None  # State Machine execution trace
     pdf_filename: Optional[str] = None
 
 
@@ -119,7 +173,6 @@ class UserResponse(BaseModel):
     id: uuid.UUID
     email: EmailStr
     full_name: Optional[str] = None
-    avatar_url: Optional[str] = None
     is_active: bool = True
     created_at: datetime
 
@@ -183,7 +236,6 @@ class ResearchJobStatusResponse(BaseModel):
 
 class UserProfileUpdate(BaseModel):
     full_name: Optional[str] = Field(None, max_length=255)
-    avatar_url: Optional[str] = Field(None, max_length=200000)
 
 
 class PasswordChangeRequest(BaseModel):
@@ -204,7 +256,6 @@ class UserProfileResponse(BaseModel):
     id: uuid.UUID
     email: EmailStr
     full_name: Optional[str] = None
-    avatar_url: Optional[str] = None
     is_active: bool = True
     created_at: datetime
     total_searches: int = 0
@@ -245,6 +296,8 @@ class SavedPaperToggleRequest(BaseModel):
     published: Optional[str] = None
     category: Optional[str] = None
     summary: Optional[dict] = None
+    abstract: Optional[str] = None
+    analysis_source: Optional[str] = None
     arxiv_id: Optional[str] = None
     notes: Optional[str] = None
 

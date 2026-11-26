@@ -1,9 +1,9 @@
 """
-Phase 2: Autonomous Query Planner
-==================================
-Replaces the brittle hardcoded SEARCH_ALIASES / CATEGORY_MAP dictionaries with a
-single fast LLM call (llama-3.1-8b-instant via Groq, ~150-250 ms) that
-autonomously decomposes any free-text query into a structured arXiv search plan.
+Autonomous Query Planner & Research Critic
+===========================================
+Employs an LLM call (`qwen/qwen3.8-27b` via Groq, ~200-500 ms) that
+autonomously decomposes any free-text query into a structured arXiv search plan,
+evaluates retrieval relevance as a critic, and executes query relaxation.
 
 Output contract
 ---------------
@@ -172,7 +172,7 @@ class QueryPlanner:
     @staticmethod
     async def plan_async(query: str) -> QueryPlan:
         """
-        Calls llama-3.1-8b-instant asynchronously.
+        Calls PLANNER_MODEL (default: qwen/qwen3.8-27b) asynchronously.
         Returns a QueryPlan dict; never raises — falls back gracefully.
         """
         client = _get_async_client()
@@ -214,7 +214,7 @@ class QueryPlanner:
     @staticmethod
     async def evaluate_relevance_async(raw_query: str, papers: list[dict]) -> tuple[bool, str]:
         """
-        Phase 4 Critic / Evaluator node:
+        Critic / Evaluator node:
         Evaluates whether retrieved papers address the raw_query sufficiently.
         Returns (passed: bool, reason: str).
         """
@@ -264,7 +264,7 @@ class QueryPlanner:
     @staticmethod
     async def refine_query_async(raw_query: str, failed_query: str, critique_reason: str) -> str:
         """
-        Phase 4 Self-Correction node:
+        Self-Correction refinement node:
         Generates a broadened / relaxed arXiv query string based on failure critique.
         """
         client = _get_async_client()

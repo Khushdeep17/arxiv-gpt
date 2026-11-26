@@ -197,5 +197,24 @@ describe("logout()", () => {
     expect(captured.current.user).toBeNull();
     expect(tokenStorage.get()).toBeNull();
   });
+
+  test("clears auth state when auth:unauthorized event is dispatched", async () => {
+    const fakeUser = { id: "uuid-5", email: "e@f.com", full_name: null, is_active: true };
+    tokenStorage.set("tok-expired");
+    fetchCurrentUser.mockResolvedValueOnce({ data: fakeUser });
+
+    const { captured } = renderWithProvider(() => {});
+    await waitFor(() => expect(captured.current.loading).toBe(false));
+    expect(captured.current.isAuthenticated).toBe(true);
+
+    act(() => {
+      tokenStorage.clear();
+      window.dispatchEvent(new Event("auth:unauthorized"));
+    });
+
+    expect(captured.current.isAuthenticated).toBe(false);
+    expect(captured.current.user).toBeNull();
+    expect(captured.current.token).toBeNull();
+  });
 });
 

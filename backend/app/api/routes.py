@@ -1,8 +1,11 @@
+import asyncio
+import hashlib
+import logging
 import os
 import uuid
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Depends, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.models.schemas import (
@@ -12,6 +15,8 @@ from app.models.schemas import (
     SynthesizeResponse,
     GeneratePdfRequest,
     GeneratePdfResponse,
+    DeepDiveRequest,
+    DeepDiveResponse,
     ResearchJobSubmitResponse,
     ResearchJobStatusResponse,
     HistoryItemUpdate,
@@ -19,14 +24,24 @@ from app.models.schemas import (
 )
 from app.models.db_models import User
 from app.agent.research_agent import ResearchAgent
+from app.core.config import settings
+from app.core.redis import cache_get, cache_set
 from app.db.session import get_db
 from app.services.persistence_service import PersistenceService
 from app.services.job_service import JobService
+from app.services.pdf_extractor_service import fetch_and_extract_pdf_text
+from app.services.summarizer_service import (
+    SummarizerService,
+    UpstreamRateLimitError,
+    is_valid_structured_summary,
+)
 from app.services.synthesis_service import SynthesisService
 from app.services.pdf_service import PDFService
+from app.services import storage_service
 from app.api.deps import get_current_user, get_optional_current_user
 from app.core.rate_limit import rate_limit
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -64,6 +79,9 @@ async def submit_research_job(
         max_results=request.max_results,
         generate_pdf=request.generate_pdf,
         generate_synthesis=request.generate_synthesis,
+        sort_by=request.sort_by,
+        date_range=request.date_range,
+        analysis_mode="abstract",
         user_id=user_id,
     )
     return job
@@ -132,6 +150,9 @@ async def search(
         generate_synthesis=request.generate_synthesis,
         db=db,
         user_id=user_id,
+        sort_by=request.sort_by,
+        date_range=request.date_range,
+        analysis_mode="abstract",
     )
 
     return {
@@ -169,13 +190,23 @@ async def synthesize_papers(
     pdf_filename = None
     if request.generate_pdf:
         try:
-            pdf_filename = PDFService.generate(
+            pdf_filename = await asyncio.to_thread(
+                PDFService.generate,
                 query=request.query,
                 papers=request.papers,
                 synthesis=synthesis,
             )
+            # Upload to S3 for persistent storage on ephemeral hosts
+            if pdf_filename:
+                try:
+                    await asyncio.to_thread(
+                        storage_service.upload_and_get_presigned_url,
+                        os.path.join("data", pdf_filename),
+                    )
+                except Exception as exc:
+                    logger.warning("S3 upload skipped (non-fatal) in synthesize: %s", exc)
         except Exception as exc:
-            pass
+            logger.warning("PDF compilation failed during synthesis (non-fatal): %s", exc)
 
     if request.search_id:
         user_id = current_user.id if current_user else None
@@ -214,6 +245,14 @@ def generate_pdf_report(
     if not pdf_filename:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to compile PDF report.")
 
+    # Upload to S3 for persistent storage on ephemeral hosts
+    try:
+        storage_service.upload_and_get_presigned_url(
+            os.path.join("data", pdf_filename)
+        )
+    except Exception as exc:
+        logger.warning("S3 upload skipped (non-fatal) in generate_pdf: %s", exc)
+
     if request.search_id:
         user_id = current_user.id if current_user else None
         PersistenceService.update_search_pdf(
@@ -226,10 +265,168 @@ def generate_pdf_report(
     return {"pdf_filename": pdf_filename}
 
 
+@router.post(
+    "/api/v1/research/deep-dive",
+    response_model=DeepDiveResponse,
+    dependencies=[Depends(rate_limit(guest_limit=6, user_limit=15, window_seconds=60))],
+)
+@router.post(
+    "/research/deep-dive",
+    response_model=DeepDiveResponse,
+    dependencies=[Depends(rate_limit(guest_limit=6, user_limit=15, window_seconds=60))],
+)
+async def deep_dive_paper(
+    request: DeepDiveRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Performs an in-depth full-PDF analysis for a single selected paper on demand.
+    Caches the comprehensive summary in existing Summary.prompt_version (`v2.0-full`)
+    without requiring any PostgreSQL schema changes.
+    """
+    full_prompt_version = f"{settings.SUMMARY_PROMPT_VERSION}-full"
+    canonical_id = PersistenceService.extract_arxiv_id(request.url) or request.url.strip()
+    redis_key = f"cache:deep_dive:{hashlib.sha256(f'{canonical_id}:{settings.SUMMARY_MODEL_NAME}:{full_prompt_version}'.encode('utf-8')).hexdigest()[:16]}"
+
+    # 1. Check PostgreSQL Summary cache first
+    try:
+        existing_paper = PersistenceService.find_paper(db, url=request.url)
+        if existing_paper is not None:
+            cached_row = PersistenceService.get_cached_summary(
+                db=db,
+                paper_id=existing_paper.id,
+                model_name=settings.SUMMARY_MODEL_NAME,
+                prompt_version=full_prompt_version,
+            )
+            if cached_row is not None and (
+                cached_row.key_contributions or cached_row.methods or cached_row.results
+            ):
+                return {
+                    "summary": {
+                        "tldr": cached_row.tldr,
+                        "key_contributions": cached_row.key_contributions,
+                        "methods": cached_row.methods,
+                        "results": cached_row.results,
+                        "why_it_matters": cached_row.why_it_matters,
+                        "citation": cached_row.citation,
+                    },
+                    "analysis_source": "full_pdf",
+                    "cached": True,
+                }
+    except Exception as exc:
+        logger.warning("Deep dive DB cache lookup failed (non-fatal): %s", exc)
+
+    # 2. Check Redis cache (only accept complete structured summaries)
+    cached_summary = await cache_get(redis_key)
+    if is_valid_structured_summary(cached_summary) and cached_summary.get("tldr"):
+        return {
+            "summary": cached_summary,
+            "analysis_source": "full_pdf",
+            "cached": True,
+        }
+
+    # 3. Fetch & extract balanced full arXiv PDF text sized for Groq 8K TPM ceiling
+    extracted_text = await fetch_and_extract_pdf_text(
+        request.url,
+        timeout_seconds=30.0,
+        max_bytes=20 * 1024 * 1024,
+        max_pages=24,
+        max_chars=13500,
+    )
+    if not extracted_text:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not download or extract text from this arXiv PDF right now. Open the arXiv PDF directly to read it.",
+        )
+
+    # 4. Run high-depth LLM analysis on the extracted full paper (with 413 retry + 429 surface)
+    paper_payload = {
+        "title": request.title,
+        "authors": request.authors,
+        "published": request.published or "",
+        "category": request.category or "",
+        "url": request.url,
+        "summary": request.abstract or "",
+        "full_text": extracted_text,
+    }
+    try:
+        summary_data = await SummarizerService.summarize_deep_dive_async(paper_payload)
+    except UpstreamRateLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+
+    has_structured_sections = bool(
+        summary_data.get("key_contributions")
+        or summary_data.get("methods")
+        or summary_data.get("results")
+    )
+    if not has_structured_sections:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Deep-dive analysis returned an incomplete response. Please try again in a moment.",
+        )
+
+    # 5. Persist in Postgres Summary table (`v2.0-full`) + Redis (24h TTL)
+    try:
+        paper_row = PersistenceService.get_or_create_paper(
+            db,
+            {
+                "title": request.title,
+                "url": request.url,
+                "authors": request.authors,
+                "published": request.published,
+                "category": request.category,
+                "abstract": request.abstract,
+            },
+        )
+        PersistenceService.save_summary(
+            db=db,
+            paper_id=paper_row.id,
+            summary_data=summary_data,
+            model_name=settings.SUMMARY_MODEL_NAME,
+            prompt_version=full_prompt_version,
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Failed to persist deep-dive summary to Postgres (non-fatal): %s", exc)
+
+    await cache_set(redis_key, summary_data, ttl_seconds=86400)
+
+    return {
+        "summary": summary_data,
+        "analysis_source": "full_pdf",
+        "cached": False,
+    }
+
+
 @router.get("/download_pdf")
 @router.get("/api/v1/download_pdf")
-def download_pdf(filename: str = Query(...)):
-    safe = os.path.basename(filename)
+def download_pdf(filename: str = Query(...), resolve: bool = Query(default=False)):
+    safe = os.path.basename(filename.replace("\\", "/")).strip()
+    if not safe or safe in (".", ".."):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid PDF filename")
+
+    # --- S3 path: resolve URL or redirect to temporary presigned URL ---
+    if storage_service.is_s3_configured():
+        s3_key = f"pdfs/{safe}"
+        presigned = storage_service.get_presigned_url(s3_key)
+        if presigned:
+            if resolve:
+                return {"storage": "s3", "download_url": presigned, "filename": safe}
+            return RedirectResponse(
+                url=presigned,
+                status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{safe}"',
+                },
+            )
+
+    # --- Local-disk fallback ---
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     candidates = [
         os.path.join("data", safe),
@@ -240,12 +437,15 @@ def download_pdf(filename: str = Query(...)):
     ]
     path = None
     for c in candidates:
-        if os.path.exists(c):
+        if os.path.isfile(c):
             path = c
             break
 
     if not path:
         raise HTTPException(404, "PDF not found")
+
+    if resolve:
+        return {"storage": "local", "download_url": None, "filename": safe}
 
     return FileResponse(
         path,
@@ -301,7 +501,7 @@ def delete_history_item(
     db: Session = Depends(get_db),
 ):
     """
-    Permanently deletes a search history item and its associated chat messages.
+    Permanently deletes a search history item and its ranked paper associations.
     Guarded by authenticated user ownership.
     """
     deleted = PersistenceService.delete_search(
@@ -360,7 +560,7 @@ def toggle_save_paper(
     return result
 
 
-@router.delete("/saved-papers/{identifier}")
+@router.delete("/saved-papers/{identifier:path}")
 def remove_saved_paper(
     identifier: str,
     current_user: User = Depends(get_current_user),

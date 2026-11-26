@@ -377,6 +377,49 @@ class TestRoutes(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 400)
 
+    def test_delete_saved_paper_by_full_url_succeeds_without_405(self):
+        test_user_id = uuid.uuid4()
+        session = self.TestSession()
+        try:
+            user = db_models.User(
+                id=test_user_id,
+                email="saved_url_user@example.com",
+                hashed_password=hash_password("Password123!"),
+                is_active=True,
+            )
+            session.add(user)
+            session.commit()
+        finally:
+            session.close()
+
+        token = create_access_token(subject=str(test_user_id))
+        headers = {"Authorization": f"Bearer {token}"}
+        paper_url = "https://arxiv.org/pdf/2012.12544v2"
+
+        save_res = self.client.post(
+            "/saved-papers/toggle",
+            json={
+                "title": "Test Saved Paper",
+                "url": paper_url,
+                "authors": ["Alice"],
+                "published": "2020-12-23",
+                "category": "cs.CL",
+                "summary": {"tldr": "Summary"},
+            },
+            headers=headers,
+        )
+        self.assertEqual(save_res.status_code, 200)
+        self.assertTrue(save_res.json()["is_saved"])
+
+        # Encoded URL with slashes must hit DELETE route cleanly (not 405 Method Not Allowed)
+        from urllib.parse import quote
+        del_res = self.client.delete(
+            f"/saved-papers/{quote(paper_url, safe='')}",
+            headers=headers,
+        )
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.json()["status"], "removed")
+
 
 if __name__ == "__main__":
     unittest.main()

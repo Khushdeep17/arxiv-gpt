@@ -5,19 +5,9 @@ import {
   Menu,
   X,
   LogOut,
-  AlertCircle,
   ChevronDown,
-  Sparkles,
-  ArrowRight,
-  Compass,
-  Search,
   Settings,
   Bookmark,
-  Loader2,
-  Clock,
-  FileText,
-  FileDown,
-  CheckCircle2,
 } from "lucide-react";
 
 import SearchBar from "../components/SearchBar";
@@ -26,9 +16,20 @@ import SynthesisCard from "../components/SynthesisCard";
 import HistorySidebar from "../components/HistorySidebar";
 import ResearchProgressStepper from "../components/ResearchProgressStepper";
 import SavedPapersModal from "../components/SavedPapersModal";
+import ResearchActionsBar, {
+  RateLimitBanner,
+  ErrorAlertBanner,
+} from "../components/ResearchActionsBar";
 import { useAuth } from "../context/AuthContext";
 import { useRateLimitCooldown } from "../hooks/useRateLimitCooldown";
 import {
+  usePaperOperations,
+  applyDeepDiveToPaper,
+  applyVersionSwitchToPaper,
+  isSamePaper,
+} from "../hooks/usePaperOperations";
+import {
+  tokenStorage,
   searchPapers,
   fetchHistory,
   updateHistoryItem,
@@ -42,7 +43,6 @@ import {
   subscribeToJobStream,
   synthesizePapers,
   generatePdfReport,
-  downloadPdfUrl,
   downloadPdfBlob,
 } from "../services/api";
 
@@ -55,7 +55,6 @@ export default function WorkspacePage() {
   const [pdfFilename, setPdfFilename] = useState(null);
   const [synthesis, setSynthesis] = useState(null);
   const [optimizedQuery, setOptimizedQuery] = useState(null);
-  const [executionTrace, setExecutionTrace] = useState(null);
   const [searchId, setSearchId] = useState(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -65,25 +64,45 @@ export default function WorkspacePage() {
   const [isSynthesisRequested, setIsSynthesisRequested] = useState(false);
   const [synthesisLoading, setSynthesisLoading] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfDownloading, setPdfDownloading] = useState(false);
   const { secondsLeft, isRateLimited, handleRateLimitError } = useRateLimitCooldown();
+  const { deepDivingUrl, runDeepDive } = usePaperOperations({
+    handleRateLimitError,
+    onError: setError,
+  });
 
-  // Saved Papers State
+  // Saved Papers Drawer State
   const [savedPapersOpen, setSavedPapersOpen] = useState(false);
+  const [savedPapersLoading, setSavedPapersLoading] = useState(false);
   const [savedPapers, setSavedPapers] = useState([]);
   const [savedPaperUrls, setSavedPaperUrls] = useState([]);
 
-  // Mobile drawer state
+  // Mobile drawer state & user menu state
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-
-  // User menu dropdown state
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef(null);
+  const activeStreamCleanupRef = useRef(null);
+  const completionTimeoutRef = useRef(null);
+
+  const clearActiveStream = useCallback(() => {
+    if (activeStreamCleanupRef.current) {
+      activeStreamCleanupRef.current();
+      activeStreamCleanupRef.current = null;
+    }
+    if (completionTimeoutRef.current) {
+      clearTimeout(completionTimeoutRef.current);
+      completionTimeoutRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearActiveStream, [clearActiveStream]);
 
   // ---------------------------------------------------------------
   // Saved Papers fetch & handlers
   // ---------------------------------------------------------------
-  const loadSavedPapers = useCallback(async () => {
-    if (!isAuthenticated) return;
+  const loadSavedPapers = useCallback(async ({ showSpinner = false } = {}) => {
+    if (!isAuthenticated || !tokenStorage.get()) return;
+    if (showSpinner) setSavedPapersLoading(true);
     try {
       const [papersRes, urlsRes] = await Promise.all([
         fetchSavedPapers(),
@@ -92,12 +111,16 @@ export default function WorkspacePage() {
       setSavedPapers(papersRes.data || []);
       setSavedPaperUrls(urlsRes.data || []);
     } catch (err) {
-      console.error("Failed to load saved papers:", err);
+      if (err?.response?.status !== 401) {
+        console.error("Failed to load saved papers:", err);
+      }
+    } finally {
+      if (showSpinner) setSavedPapersLoading(false);
     }
   }, [isAuthenticated]);
 
   const handleToggleSavePaper = async (paper) => {
-    if (!isAuthenticated) {
+    if (!isAuthenticated || !tokenStorage.get()) {
       setError("Please sign in or create an account to bookmark and save papers.");
       return;
     }
@@ -105,10 +128,9 @@ export default function WorkspacePage() {
     const paperUrl = paper.url;
     const isCurrentlySaved = savedPaperUrls.includes(paperUrl);
 
-    // Optimistic UI toggle
     if (isCurrentlySaved) {
       setSavedPaperUrls((prev) => prev.filter((u) => u !== paperUrl));
-      setSavedPapers((prev) => prev.filter((p) => p.url !== paperUrl));
+      setSavedPapers((prev) => prev.filter((p) => !isSamePaper(p, paper)));
     } else {
       setSavedPaperUrls((prev) => [...prev, paperUrl]);
       setSavedPapers((prev) => [paper, ...prev]);
@@ -118,26 +140,46 @@ export default function WorkspacePage() {
       await toggleSavePaper({
         title: paper.title,
         url: paper.url,
-        authors: Array.isArray(paper.authors) ? paper.authors : [paper.authors],
+        authors: Array.isArray(paper.authors) ? paper.authors : [paper.authors].filter(Boolean),
         published: paper.published,
         category: paper.category,
         summary: paper.summary,
+        abstract: paper.abstract,
+        analysis_source: paper.analysis_source,
       });
       loadSavedPapers();
     } catch (err) {
+      if (err?.response?.status === 401) {
+        setError("Your session expired. Please sign in again to save papers.");
+        return;
+      }
       console.error("Failed to toggle save paper:", err);
       loadSavedPapers();
     }
   };
 
-  const handleRemoveSavedPaper = async (identifier) => {
-    setSavedPapers((prev) => prev.filter((p) => p.paper_id !== identifier && p.url !== identifier));
-    setSavedPaperUrls((prev) => prev.filter((u) => u !== identifier));
+  const handleRemoveSavedPaper = async (paperOrId) => {
+    const isObj = typeof paperOrId === "object" && paperOrId !== null;
+    const identifier = isObj ? paperOrId.paper_id || paperOrId.url : paperOrId;
+    const targetUrl = isObj ? paperOrId.url : paperOrId;
+
+    setSavedPapers((prev) =>
+      prev.filter((p) =>
+        isObj ? !isSamePaper(p, paperOrId) : p.paper_id !== identifier && p.url !== identifier
+      )
+    );
+    if (targetUrl) {
+      setSavedPaperUrls((prev) => prev.filter((u) => u !== targetUrl && u !== identifier));
+    }
 
     try {
       await removeSavedPaper(identifier);
       loadSavedPapers();
     } catch (err) {
+      if (err?.response?.status === 401) {
+        setError("Your session expired. Please sign in again.");
+        return;
+      }
       console.error("Failed to remove saved paper:", err);
       loadSavedPapers();
     }
@@ -147,6 +189,7 @@ export default function WorkspacePage() {
   // Server-side history fetch for authenticated users
   // ---------------------------------------------------------------
   const loadServerHistory = useCallback(async () => {
+    if (!tokenStorage.get()) return;
     setHistoryLoading(true);
     try {
       const res = await fetchHistory();
@@ -156,14 +199,14 @@ export default function WorkspacePage() {
         title: entry.title || entry.query,
         isPinned: Boolean(entry.is_pinned),
         timestamp: entry.timestamp,
-        pdfFilename: entry.pdf_filename || null,
+        pdfFilename: entry.pdfFilename || entry.pdf_filename || null,
         synthesis: entry.synthesis || null,
         optimizedQuery: entry.optimized_query || null,
         papers: Array.isArray(entry.papers) ? entry.papers : [],
       }));
       setHistory(entries);
     } catch {
-      // Keep existing local state on network error
+      // Keep existing local state on network/auth error
     } finally {
       setHistoryLoading(false);
     }
@@ -234,22 +277,50 @@ export default function WorkspacePage() {
     prevAuthRef.current = isAuthenticated;
   }, [isAuthenticated, authLoading, loadServerHistory, loadSavedPapers]);
 
+  const handleNewResearch = useCallback(() => {
+    clearActiveStream();
+    setSearchLoading(false);
+    setLiveJobState(null);
+    setError("");
+    document.getElementById("search-input")?.focus();
+  }, [clearActiveStream]);
+
+  const handleCancelSearch = useCallback(() => {
+    clearActiveStream();
+    setSearchLoading(false);
+    setLiveJobState(null);
+  }, [clearActiveStream]);
+
   // ---------------------------------------------------------------
   // SDE Async Job Queue & SSE Search handler
   // ---------------------------------------------------------------
-  const handleSearch = async ({ query: q, maxResults, generatePdf = false, generateSynthesis = false }) => {
+  const handleSearch = async ({
+    query: q,
+    maxResults,
+    sortBy = "relevance",
+    dateRange = "all",
+    sort_by,
+    date_range,
+    generatePdf = false,
+    generateSynthesis = false,
+  }) => {
     const cleanQ = (q || query).trim();
     if (!cleanQ) return;
+
+    const resolvedSort = sort_by || sortBy || "relevance";
+    const resolvedRange = date_range || dateRange || "all";
 
     setIsSynthesisRequested(!!generateSynthesis);
     setSearchLoading(true);
     setSynthesis(null);
     setPdfFilename(null);
     setError("");
+    clearActiveStream();
+
     setLiveJobState({
       stage: "PLANNING",
       progress: 10,
-      message: "Submitting research task to distributed worker queue...",
+      message: "Starting research search...",
     });
 
     try {
@@ -257,6 +328,8 @@ export default function WorkspacePage() {
       const jobRes = await submitResearchJob({
         query: cleanQ,
         max_results: maxResults || 3,
+        sort_by: resolvedSort,
+        date_range: resolvedRange,
         generate_pdf: !!generatePdf,
         generate_synthesis: !!generateSynthesis,
       });
@@ -267,7 +340,7 @@ export default function WorkspacePage() {
       }
 
       // 2. Subscribe to real-time Server-Sent Events stream
-      subscribeToJobStream(
+      activeStreamCleanupRef.current = subscribeToJobStream(
         jobId,
         (progressData) => {
           setLiveJobState({
@@ -290,12 +363,12 @@ export default function WorkspacePage() {
             message: "Research complete! Rendering synthesized insights...",
           });
 
-          setTimeout(() => {
+          completionTimeoutRef.current = setTimeout(() => {
+            completionTimeoutRef.current = null;
             setPapers(paperList);
             setPdfFilename(result.pdf_filename || null);
             setSynthesis(result.synthesis || null);
             setOptimizedQuery(result.optimized_query || null);
-            setExecutionTrace(result.execution_trace || null);
             setSearchId(result.search_id || null);
             setLiveJobState(null);
             setSearchLoading(false);
@@ -305,7 +378,7 @@ export default function WorkspacePage() {
             }
           }, 400);
 
-          if (isAuthenticated) {
+          if (isAuthenticated && tokenStorage.get()) {
             loadServerHistory();
           }
         },
@@ -326,6 +399,8 @@ export default function WorkspacePage() {
         const res = await searchPapers({
           query: cleanQ,
           max_results: maxResults || 3,
+          sort_by: resolvedSort,
+          date_range: resolvedRange,
           generate_pdf: !!generatePdf,
         });
 
@@ -338,7 +413,6 @@ export default function WorkspacePage() {
         setPdfFilename(res.data?.pdf_filename || null);
         setSynthesis(res.data?.synthesis || null);
         setOptimizedQuery(res.data?.optimized_query || null);
-        setExecutionTrace(res.data?.execution_trace || null);
         setSearchId(res.data?.search_id || null);
 
         if (isAuthenticated) {
@@ -364,10 +438,10 @@ export default function WorkspacePage() {
     setError("");
     try {
       const res = await synthesizePapers({
-        query: optimizedQuery || query,
+        query: query || optimizedQuery,
         papers: papers,
         search_id: searchId,
-        generate_pdf: false,
+        generate_pdf: Boolean(pdfFilename),
       });
       if (res.data?.synthesis) {
         setSynthesis(res.data.synthesis);
@@ -437,6 +511,46 @@ export default function WorkspacePage() {
     }
   };
 
+  // ---------------------------------------------------------------
+  // Individual Paper Deep Dive & Two-Way Version Switcher
+  // ---------------------------------------------------------------
+  const handleDeepDivePaper = (paper) => {
+    runDeepDive(paper, (updatedSummary, updatedSource) => {
+      const upgradePaperRecord = (p) =>
+        isSamePaper(p, paper)
+          ? applyDeepDiveToPaper(p, updatedSummary, updatedSource)
+          : p;
+
+      setPapers((prev) => prev.map(upgradePaperRecord));
+      setSavedPapers((prev) => prev.map(upgradePaperRecord));
+      setPdfFilename(null);
+      setHistory((prev) =>
+        prev.map((entry) => ({
+          ...entry,
+          papers: Array.isArray(entry.papers)
+            ? entry.papers.map(upgradePaperRecord)
+            : entry.papers,
+        }))
+      );
+    });
+  };
+
+  const handleSwitchPaperVersion = useCallback((paper, targetSource) => {
+    if (!paper?.url) return;
+    const switchRecord = (p) =>
+      isSamePaper(p, paper) ? applyVersionSwitchToPaper(p, targetSource) : p;
+
+    setPapers((prev) => prev.map(switchRecord));
+    setSavedPapers((prev) => prev.map(switchRecord));
+    setPdfFilename(null);
+    setHistory((prev) =>
+      prev.map((entry) => ({
+        ...entry,
+        papers: Array.isArray(entry.papers) ? entry.papers.map(switchRecord) : entry.papers,
+      }))
+    );
+  }, []);
+
   // Support URL ?q=... query param on initial load
   const initialParamProcessed = useRef(false);
   useEffect(() => {
@@ -448,9 +562,9 @@ export default function WorkspacePage() {
     }
   }, [searchParams]);
 
-  // Close dropdown on outside click
+  // Close user menu dropdown on outside click
   useEffect(() => {
-    if (!userMenuOpen) return;
+    if (!userMenuOpen) return undefined;
     const handleClick = (e) => {
       if (userMenuRef.current && !userMenuRef.current.contains(e.target)) {
         setUserMenuOpen(false);
@@ -473,19 +587,22 @@ export default function WorkspacePage() {
   return (
     <div className="h-screen h-[100dvh] w-full bg-dark-canvas text-dark-primary flex flex-col overflow-hidden selection:bg-indigo-600/30">
       {/* ── Top Navigation Bar (Fixed height, pinned at top) ────────── */}
-      <header className="h-14 shrink-0 bg-dark-sidebar/95 backdrop-blur-md border-b border-dark-border-subtle px-4 sm:px-6 flex items-center justify-between z-30 shadow-xs">
+      <header className="h-14 shrink-0 bg-dark-sidebar/95 backdrop-blur-md border-b border-dark-border-subtle px-4 sm:px-6 flex items-center justify-between z-30 shadow-sm">
         <div className="flex items-center gap-3">
           {/* Mobile History Drawer Toggle */}
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
-            className="md:hidden p-1.5 rounded-xl text-dark-secondary hover:text-dark-primary hover:bg-dark-card transition-colors"
+            className="md:hidden p-1.5 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-dark-secondary hover:text-dark-primary hover:bg-dark-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             aria-label="Open history sidebar"
           >
             <Menu className="w-5 h-5" />
           </button>
 
-          <Link to="/" className="flex items-center gap-2.5 group">
+          <Link
+            to="/"
+            className="flex items-center gap-2.5 group rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
             <div className="w-8 h-8 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-sm shadow-indigo-950 group-hover:bg-indigo-500 transition-colors">
               <BookOpen className="w-4 h-4" />
             </div>
@@ -500,11 +617,11 @@ export default function WorkspacePage() {
           </Link>
         </div>
 
-        {/* Right Nav: Home link + Saved Papers + Profile */}
+        {/* Right Nav: Home link + Saved Papers drawer trigger + Profile */}
         <div className="flex items-center gap-2 sm:gap-3">
           <Link
             to="/"
-            className="text-xs font-medium text-dark-secondary hover:text-dark-primary px-2.5 py-1.5 rounded-lg hover:bg-dark-card transition-colors"
+            className="hidden sm:inline-block text-xs font-medium text-dark-secondary hover:text-dark-primary px-2.5 py-1.5 rounded-lg hover:bg-dark-card transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             Home
           </Link>
@@ -512,9 +629,14 @@ export default function WorkspacePage() {
           {isAuthenticated && (
             <button
               type="button"
-              onClick={() => setSavedPapersOpen(true)}
-              className="flex items-center gap-1.5 text-xs font-medium text-dark-secondary hover:text-dark-primary px-2.5 py-1.5 rounded-xl border border-dark-border bg-dark-card hover:bg-dark-card-hover transition-colors shadow-xs"
-              title="View Bookmarked Papers"
+              onClick={() => {
+                setSavedPapersOpen(true);
+                if (savedPapers.length === 0) {
+                  loadSavedPapers({ showSpinner: true });
+                }
+              }}
+              className="flex items-center gap-1.5 text-xs font-medium text-dark-secondary hover:text-dark-primary px-2.5 py-1.5 rounded-xl border border-dark-border bg-dark-card hover:bg-dark-card-hover transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 cursor-pointer"
+              title="Open Saved Papers Sidebar"
             >
               <Bookmark className="w-3.5 h-3.5 text-indigo-400" />
               <span className="hidden sm:inline">Saved</span>
@@ -530,27 +652,23 @@ export default function WorkspacePage() {
             <div className="relative" ref={userMenuRef}>
               <button
                 type="button"
-                onClick={() => setUserMenuOpen(!userMenuOpen)}
+                onClick={() => setUserMenuOpen((prev) => !prev)}
                 className="flex items-center gap-2 pl-2 pr-2.5 py-1 rounded-xl border border-dark-border hover:border-slate-700
-                           bg-dark-card hover:bg-dark-card-hover transition-colors text-xs font-semibold text-dark-secondary hover:text-dark-primary shadow-xs"
+                           bg-dark-card hover:bg-dark-card-hover transition-colors text-xs font-semibold text-dark-secondary hover:text-dark-primary shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 cursor-pointer"
                 aria-expanded={userMenuOpen}
                 aria-haspopup="menu"
               >
-                {user?.avatar_url ? (
-                  <img
-                    src={user.avatar_url}
-                    alt={displayName}
-                    className="w-6 h-6 rounded-lg object-cover border border-indigo-500/40"
-                  />
-                ) : (
-                  <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center text-[11px] font-bold">
-                    {userInitials}
-                  </span>
-                )}
+                <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center text-[11px] font-bold">
+                  {userInitials}
+                </span>
                 <span className="max-w-[120px] truncate hidden sm:inline text-dark-primary">
                   {displayName}
                 </span>
-                <ChevronDown className={`w-3.5 h-3.5 text-dark-muted transition-transform ${userMenuOpen ? "rotate-180" : ""}`} />
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-dark-muted transition-transform ${
+                    userMenuOpen ? "rotate-180" : ""
+                  }`}
+                />
               </button>
 
               {userMenuOpen && (
@@ -571,7 +689,7 @@ export default function WorkspacePage() {
                     to="/settings"
                     role="menuitem"
                     onClick={() => setUserMenuOpen(false)}
-                    className="w-full flex items-center gap-2.5 px-4 py-2.5 text-dark-secondary hover:bg-dark-card-hover hover:text-indigo-400 transition-colors font-medium text-left"
+                    className="w-full flex items-center gap-2.5 px-4 py-2.5 text-dark-secondary hover:bg-dark-card-hover hover:text-indigo-400 transition-colors font-medium text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500"
                   >
                     <Settings className="w-4 h-4 text-dark-muted" />
                     <span>Account Settings</span>
@@ -581,9 +699,9 @@ export default function WorkspacePage() {
                     type="button"
                     role="menuitem"
                     onClick={handleLogout}
-                    className="w-full flex items-center gap-2.5 px-4 py-2.5 text-dark-secondary hover:bg-dark-card-hover hover:text-rose-400 transition-colors font-medium text-left"
+                    className="w-full flex items-center gap-2.5 px-4 py-2.5 text-dark-secondary hover:bg-dark-card-hover hover:text-rose-400 transition-colors font-medium text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-rose-500 cursor-pointer"
                   >
-                    <LogOut className="w-4 h-4 text-dark-muted group-hover:text-rose-400" />
+                    <LogOut className="w-4 h-4 text-dark-muted" />
                     <span>Sign out</span>
                   </button>
                 </div>
@@ -593,13 +711,13 @@ export default function WorkspacePage() {
             <div className="flex items-center gap-2">
               <Link
                 to="/login"
-                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-dark-secondary hover:text-dark-primary hover:bg-dark-subtle transition-colors"
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-dark-secondary hover:text-dark-primary hover:bg-dark-subtle transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               >
                 Sign in
               </Link>
               <Link
                 to="/register"
-                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 shadow-sm shadow-indigo-950 transition-colors"
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 shadow-sm shadow-indigo-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
               >
                 Create account
               </Link>
@@ -615,6 +733,7 @@ export default function WorkspacePage() {
           <HistorySidebar
             history={history}
             isAuthenticated={isAuthenticated}
+            activeSearchId={searchId}
             setPapers={setPapers}
             setPdfFilename={setPdfFilename}
             setQuery={setQuery}
@@ -622,8 +741,10 @@ export default function WorkspacePage() {
             setOptimizedQuery={setOptimizedQuery}
             setSearchId={setSearchId}
             loading={historyLoading}
+            onNewResearch={handleNewResearch}
             onUpdateItem={handleUpdateHistoryItem}
             onDeleteItem={handleDeleteHistoryItem}
+            onDownloadError={(msg) => setError(msg)}
           />
         </div>
 
@@ -632,7 +753,7 @@ export default function WorkspacePage() {
           <div className="fixed inset-0 z-50 md:hidden flex">
             {/* Backdrop */}
             <div
-              className="fixed inset-0 bg-black/70 backdrop-blur-xs transition-opacity"
+              className="fixed inset-0 bg-black/70 backdrop-blur-sm transition-opacity"
               onClick={() => setMobileDrawerOpen(false)}
             />
 
@@ -643,7 +764,7 @@ export default function WorkspacePage() {
                 <button
                   type="button"
                   onClick={() => setMobileDrawerOpen(false)}
-                  className="p-1 rounded-lg text-dark-muted hover:text-dark-primary hover:bg-dark-subtle"
+                  className="p-1.5 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary hover:bg-dark-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                   aria-label="Close drawer"
                 >
                   <X className="w-4 h-4" />
@@ -653,6 +774,7 @@ export default function WorkspacePage() {
                 <HistorySidebar
                   history={history}
                   isAuthenticated={isAuthenticated}
+                  activeSearchId={searchId}
                   setPapers={setPapers}
                   setPdfFilename={setPdfFilename}
                   setQuery={setQuery}
@@ -660,8 +782,10 @@ export default function WorkspacePage() {
                   setOptimizedQuery={setOptimizedQuery}
                   setSearchId={setSearchId}
                   loading={historyLoading}
+                  onNewResearch={handleNewResearch}
                   onUpdateItem={handleUpdateHistoryItem}
                   onDeleteItem={handleDeleteHistoryItem}
+                  onDownloadError={(msg) => setError(msg)}
                   onItemClick={() => setMobileDrawerOpen(false)}
                 />
               </div>
@@ -672,27 +796,8 @@ export default function WorkspacePage() {
         {/* Main Content Canvas (Only this element scrolls) */}
         <main className="flex-1 h-full overflow-y-auto px-4 sm:px-8 py-8 sm:py-10">
           <div className="max-w-4xl mx-auto space-y-8">
-            {/* AI Rate Limit Cooldown Warning Banner */}
-            {isRateLimited && (
-              <div
-                role="alert"
-                className="flex items-center justify-between rounded-2xl border border-amber-500/30 bg-amber-500/10 px-5 py-3.5 text-sm text-amber-200 shadow-md animate-fade-in"
-              >
-                <div className="flex items-center gap-3">
-                  <Clock className="w-5 h-5 text-amber-400 shrink-0 animate-pulse" />
-                  <span>
-                    AI rate limit reached. Cooling down for{" "}
-                    <strong className="font-mono text-amber-300 font-bold text-base">
-                      {secondsLeft}s
-                    </strong>
-                    …
-                  </span>
-                </div>
-                <span className="text-[11px] font-mono font-medium text-amber-400/90 bg-amber-500/20 px-2.5 py-1 rounded-lg border border-amber-500/30">
-                  Auto-unlocking
-                </span>
-              </div>
-            )}
+            <h1 className="sr-only">arXiv-GPT Research Workspace</h1>
+            <RateLimitBanner isRateLimited={isRateLimited} secondsLeft={secondsLeft} />
 
             {/* Search Input Section */}
             <SearchBar
@@ -711,146 +816,95 @@ export default function WorkspacePage() {
                 progress={liveJobState.progress}
                 message={liveJobState.message}
                 includeSynthesis={isSynthesisRequested}
+                onCancel={handleCancelSearch}
               />
             )}
 
-            {/* Error Notification */}
-            {error && (
-              <div
-                role="alert"
-                className="p-4 rounded-xl bg-rose-950/30 border border-rose-900/50 text-rose-300 text-sm flex items-start gap-3 shadow-xs"
-              >
-                <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-                <div>
-                  <h4 className="font-semibold text-rose-200">Search Encountered an Error</h4>
-                  <p className="mt-0.5 text-xs text-rose-300/90">{error}</p>
-                </div>
-              </div>
-            )}
+            <ErrorAlertBanner error={error} onDismiss={() => setError("")} />
 
             {/* Clean Initial Canvas when no search is active */}
-            {papers.length === 0 && !searchLoading && (
-              <div className="py-24 text-center select-none pointer-events-none">
-                <p className="text-xs text-dark-muted font-mono tracking-wide">
-                  Type any scientific topic, paper title, or arXiv query above to begin exploration.
+            {papers.length === 0 && !searchLoading && !error && (
+              <div className="rounded-2xl border border-dark-border-subtle bg-dark-card/40 p-6 sm:p-7">
+                <p className="text-xs font-semibold uppercase tracking-wider text-dark-muted text-center mb-5">
+                  How it works
                 </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-left">
+                  <div className="p-4 rounded-xl bg-dark-inset/60 border border-dark-border-subtle space-y-1.5">
+                    <span className="text-xs font-bold text-indigo-400">1. Search by topic</span>
+                    <p className="text-xs text-dark-secondary leading-relaxed">
+                      Ask a research question and filter papers from 30 days up to 3 years.
+                    </p>
+                  </div>
+                  <div className="p-4 rounded-xl bg-dark-inset/60 border border-dark-border-subtle space-y-1.5">
+                    <span className="text-xs font-bold text-sky-400">2. Review takeaways</span>
+                    <p className="text-xs text-dark-secondary leading-relaxed">
+                      Scan executive TL;DRs, methods, findings, and copy BibTeX citations.
+                    </p>
+                  </div>
+                  <div className="p-4 rounded-xl bg-dark-inset/60 border border-dark-border-subtle space-y-1.5">
+                    <span className="text-xs font-bold text-emerald-400">3. Synthesize &amp; export</span>
+                    <p className="text-xs text-dark-secondary leading-relaxed">
+                      Compare study consensus and download a clean PDF reading brief.
+                    </p>
+                  </div>
+                </div>
               </div>
             )}
 
             {/* Research Intelligence Action Toolbar (Rendered whenever papers are loaded) */}
             {papers.length > 0 && !searchLoading && (
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border border-dark-border bg-dark-card shadow-lg animate-fade-in">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-indigo-950/60 border border-indigo-800/40 flex items-center justify-center text-indigo-400 shrink-0">
-                    <Sparkles className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="text-xs font-semibold text-dark-primary flex items-center gap-2">
-                      <span>Research Actions</span>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
-                        {papers.length} Papers Retrieved
-                      </span>
-                    </h3>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  {/* Synthesis Button or Badge */}
-                  {!synthesis ? (
-                    <button
-                      type="button"
-                      onClick={handleOnDemandSynthesis}
-                      disabled={synthesisLoading || isRateLimited}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-white font-medium text-xs shadow-sm shadow-indigo-950 transition-all disabled:opacity-50 cursor-pointer"
-                    >
-                      {synthesisLoading ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Synthesizing Literature…</span>
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>Generate Meta-Synthesis</span>
-                        </>
-                      )}
-                    </button>
-                  ) : (
-                    <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-950/40 border border-indigo-800/40 text-indigo-300 text-xs font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>Synthesis Generated</span>
-                    </div>
-                  )}
-
-                  {/* PDF Compile Button or Download Link */}
-                  {!pdfFilename ? (
-                    <button
-                      type="button"
-                      onClick={handleOnDemandPdf}
-                      disabled={pdfLoading || isRateLimited}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 active:bg-slate-900 border border-slate-700 text-slate-200 font-medium text-xs transition-all disabled:opacity-50 cursor-pointer"
-                    >
-                      {pdfLoading ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Compiling PDF…</span>
-                        </>
-                      ) : (
-                        <>
-                          <FileText className="w-3.5 h-3.5 text-indigo-400" />
-                          <span>Compile PDF Report</span>
-                        </>
-                      )}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        try {
-                          downloadPdfBlob(pdfFilename, query || optimizedQuery);
-                        } catch (err) {
-                          console.error("PDF download failed:", err);
-                          window.open(downloadPdfUrl(pdfFilename), "_blank");
-                        }
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-medium text-xs shadow-sm shadow-emerald-950 transition-colors cursor-pointer"
-                    >
-                      <FileDown className="w-3.5 h-3.5" />
-                      <span>Download Report (PDF)</span>
-                    </button>
-                  )}
-                </div>
-              </div>
+              <ResearchActionsBar
+                title="Research Actions"
+                badgeText={`${papers.length} Papers Retrieved`}
+                synthesis={synthesis}
+                synthesisLoading={synthesisLoading}
+                onSynthesize={handleOnDemandSynthesis}
+                pdfFilename={pdfFilename}
+                pdfLoading={pdfLoading}
+                pdfDownloading={pdfDownloading}
+                onCompilePdf={handleOnDemandPdf}
+                onDownloadPdf={async () => {
+                  setPdfDownloading(true);
+                  try {
+                    await downloadPdfBlob(pdfFilename, query || optimizedQuery);
+                  } catch (err) {
+                    console.error("PDF download failed:", err);
+                    setError(formatApiError(err, "Failed to download PDF report."));
+                  } finally {
+                    setPdfDownloading(false);
+                  }
+                }}
+                isRateLimited={isRateLimited}
+              />
             )}
 
             {/* Comparative Synthesis Card (Rendered when synthesis data is present) */}
-            {synthesis && (
-              <SynthesisCard
-                synthesis={synthesis}
-                optimizedQuery={optimizedQuery}
-                executionTrace={executionTrace}
-              />
-            )}
+            {synthesis && <SynthesisCard synthesis={synthesis} />}
 
             {/* Paper Results Section */}
             {papers.length > 0 && (
               <PaperList
                 papers={papers}
-                pdfFilename={pdfFilename}
                 savedPaperUrls={savedPaperUrls}
-                onToggleSave={isAuthenticated ? handleToggleSavePaper : null}
+                onToggleSave={handleToggleSavePaper}
+                onDeepDive={handleDeepDivePaper}
+                onSwitchVersion={handleSwitchPaperVersion}
+                deepDivingUrl={deepDivingUrl}
+                deepDiveDisabled={isRateLimited}
               />
             )}
           </div>
         </main>
       </div>
 
-      {/* Saved Papers Slide-over Drawer */}
+      {/* Saved Papers Right Slide-over Sidebar */}
       <SavedPapersModal
         isOpen={savedPapersOpen}
         onClose={() => setSavedPapersOpen(false)}
         savedPapers={savedPapers}
+        loading={savedPapersLoading}
         onRemovePaper={handleRemoveSavedPaper}
+        onSwitchVersion={handleSwitchPaperVersion}
       />
     </div>
   );

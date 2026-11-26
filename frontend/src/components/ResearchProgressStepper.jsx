@@ -1,13 +1,13 @@
 import React from "react";
-import { Sparkles, CheckCircle2, Loader2, ArrowRight } from "lucide-react";
+import { Sparkles, CheckCircle2, Loader2, ArrowRight, X } from "lucide-react";
 
 const STAGES = [
-  { key: "PLANNING", label: "Query Planning", desc: "Intent & taxonomy heuristics" },
-  { key: "FETCHING", label: "Paper Ingestion", desc: "arXiv retrieval & deduplication" },
-  { key: "EVALUATING", label: "Relevance Critic", desc: "Domain verification loop" },
-  { key: "SUMMARIZING", label: "Groq Summaries", desc: "Parallel 120B model inference" },
-  { key: "SYNTHESIZING", label: "Meta-Synthesis", desc: "Cross-document comparative review" },
-  { key: "PERSISTING", label: "Persistence", desc: "PostgreSQL & cache indexing" },
+  { key: "PLANNING", label: "Plan Query", desc: "Expanding search keywords" },
+  { key: "FETCHING", label: "Fetch Papers", desc: "Querying arXiv catalog" },
+  { key: "EVALUATING", label: "Check Relevance", desc: "Verifying topic alignment" },
+  { key: "SUMMARIZING", label: "Summarize", desc: "Extracting key findings" },
+  { key: "SYNTHESIZING", label: "Meta-Synthesis", desc: "Comparing across papers" },
+  { key: "PERSISTING", label: "Finalize", desc: "Saving session & cache" },
 ];
 
 export default function ResearchProgressStepper({
@@ -15,6 +15,7 @@ export default function ResearchProgressStepper({
   progress,
   message,
   includeSynthesis = false,
+  onCancel,
 }) {
   const stagesToDisplay = includeSynthesis
     ? STAGES
@@ -31,31 +32,45 @@ export default function ResearchProgressStepper({
       : 0;
 
   return (
-    <div className="w-full max-w-4xl mx-auto my-6 p-6 bg-slate-900/90 border border-indigo-500/30 rounded-2xl shadow-2xl backdrop-blur-md animate-fade-in text-white">
+    <div className="w-full max-w-4xl mx-auto my-6 p-6 bg-dark-card border border-indigo-500/30 rounded-2xl shadow-2xl backdrop-blur-md animate-fadeIn text-dark-primary">
       {/* Header */}
-      <div className="flex items-center justify-between mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-500 flex items-center justify-center shadow-md shadow-indigo-500/20">
             <Sparkles className="w-5 h-5 text-white animate-spin-slow" />
           </div>
           <div>
-            <h3 className="font-semibold text-slate-100 text-sm md:text-base">
-              Autonomous Research Agent Pipeline
+            <h3 className="font-semibold text-dark-primary text-sm md:text-base">
+              Research Pipeline
             </h3>
-            <p className="text-xs text-slate-400">
-              Distributed asynchronous orchestration &bull; Real-time Event Stream
+            <p className="text-xs text-dark-secondary">
+              Searching arXiv &amp; synthesizing structured insights
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 px-3 py-1 bg-indigo-950/80 border border-indigo-500/30 rounded-full text-xs font-medium text-indigo-300">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-          <span>{progress}%</span>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 px-3 py-1 bg-indigo-950/80 border border-indigo-500/30 rounded-full text-xs font-medium text-indigo-300">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+            <span>{progress}%</span>
+          </div>
+
+          {onCancel && progress < 100 && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium text-dark-secondary hover:text-dark-primary bg-dark-inset hover:bg-dark-subtle border border-dark-border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              title="Cancel running search"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Cancel</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Progress Bar */}
-      <div className="w-full bg-slate-800 rounded-full h-2 mb-6 overflow-hidden">
+      <div className="w-full bg-dark-inset rounded-full h-2 mb-6 overflow-hidden">
         <div
           className="bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 h-2 rounded-full transition-all duration-500 ease-out shadow-sm shadow-indigo-500/50"
           style={{ width: `${Math.max(5, Math.min(100, progress))}%` }}
@@ -79,8 +94,8 @@ export default function ResearchProgressStepper({
                 isCurrent
                   ? "bg-indigo-950/60 border-indigo-500/60 shadow-lg shadow-indigo-500/10 ring-1 ring-indigo-500/30"
                   : isDone
-                  ? "bg-slate-800/40 border-emerald-500/30 text-slate-300"
-                  : "bg-slate-900/40 border-slate-800 text-slate-500"
+                  ? "bg-dark-subtle/60 border-emerald-500/30 text-dark-primary"
+                  : "bg-dark-inset/60 border-dark-border-subtle text-dark-muted"
               }`}
             >
               <div className="flex items-center gap-1.5 mb-1">
@@ -89,19 +104,19 @@ export default function ResearchProgressStepper({
                 ) : isCurrent ? (
                   <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
                 ) : (
-                  <span className="w-3.5 h-3.5 rounded-full border border-slate-700 flex items-center justify-center text-[9px] text-slate-600">
+                  <span className="w-3.5 h-3.5 rounded-full border border-dark-border flex items-center justify-center text-[9px] text-dark-muted">
                     {idx + 1}
                   </span>
                 )}
                 <span
                   className={`text-xs font-medium truncate ${
-                    isCurrent ? "text-indigo-200 font-semibold" : isDone ? "text-slate-300" : "text-slate-500"
+                    isCurrent ? "text-indigo-200 font-semibold" : isDone ? "text-dark-primary" : "text-dark-muted"
                   }`}
                 >
                   {s.label}
                 </span>
               </div>
-              <p className="text-[10px] text-slate-400 truncate hidden sm:block">
+              <p className="text-[10px] text-dark-secondary truncate hidden sm:block">
                 {s.desc}
               </p>
             </div>
@@ -111,9 +126,9 @@ export default function ResearchProgressStepper({
 
       {/* Live Status Message */}
       {message && (
-        <div className="flex items-center gap-2 text-xs text-slate-300 bg-slate-800/50 px-3.5 py-2 rounded-lg border border-slate-700/50">
+        <div className="flex items-center gap-2 text-xs text-dark-secondary bg-dark-inset px-3.5 py-2 rounded-lg border border-dark-border">
           <ArrowRight className="w-3.5 h-3.5 text-indigo-400 shrink-0 animate-pulse" />
-          <span className="font-mono text-slate-300 truncate">{message}</span>
+          <span className="font-mono text-dark-secondary truncate">{message}</span>
         </div>
       )}
     </div>

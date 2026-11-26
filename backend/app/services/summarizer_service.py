@@ -2,39 +2,102 @@ import asyncio
 import json
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from groq import AsyncGroq, Groq
 from app.core.config import settings
+from app.services.pdf_extractor_service import slice_balanced_text
 
 logger = logging.getLogger(__name__)
 
+
+def is_valid_structured_summary(summary: Any) -> bool:
+    """
+    Returns True only when a summary contains real extracted insights rather than
+    an empty/degraded fallback stub, preventing corrupted entries from poisoning caches.
+    """
+    if not isinstance(summary, dict):
+        return False
+    return bool(
+        summary.get("key_contributions")
+        or summary.get("methods")
+        or summary.get("results")
+    )
+
+
+class UpstreamRateLimitError(RuntimeError):
+    """Raised when Groq rejects a request due to TPM/RPM sliding-window limits."""
+
+    def __init__(self, message: str, retry_after: int = 30):
+        super().__init__(message)
+        self.retry_after = max(5, int(retry_after))
+
 # ---------------------------------------------------------------------------
-# Native string prompt template (zero LangChain dependencies)
+# Prompt Templates v2 (Abstract Scan & Full-PDF Deep Read)
 # ---------------------------------------------------------------------------
-SUMMARIZER_PROMPT = """You summarize research papers for a dashboard that users scan in under 30 seconds.
-Return ONLY valid JSON. Keep every field concise and easy to scan.
-Focus on the main contribution, core methodology, and headline findings.
-Do not rewrite the abstract or include unnecessary implementation details.
-Use short bullet points and do not invent information.
+_JSON_SCHEMA_SPEC = """{
+  "tldr": "1-2 crisp sentences capturing the core problem, approach, and headline takeaway.",
+  "key_contributions": [
+    "Specific novelty or claim compared to prior work (2-3 concrete bullets)."
+  ],
+  "methods": [
+    "Concrete architecture, algorithm, training objective, or framework details (2-4 bullets)."
+  ],
+  "results": [
+    "Key empirical benchmarks, datasets, baseline comparisons, or quantitative gains verbatim where stated; if quantitative metrics are absent, state the reported qualitative findings cleanly (2-4 bullets)."
+  ],
+  "why_it_matters": "1-2 sentences explaining scientific/practical significance and any stated scope or limitations.",
+  "citation": "FirstAuthorSurname et al., YEAR"
+}"""
+
+_DEEP_DIVE_JSON_SCHEMA_SPEC = """{
+  "tldr": "3-4 comprehensive sentences: background problem, the paper's exact core innovation, strongest empirical result across benchmarks, and headline conclusion.",
+  "key_contributions": [
+    "Contribution Label: Detailed technical explanation of the theoretical, algorithmic, or architectural novelty and how it differs from prior work (4-5 thorough bullets)."
+  ],
+  "methods": [
+    "Technical Component / Training Stage: In-depth breakdown of model architecture, mathematical/loss formulation, algorithm steps, hyperparameters, data curation, or inference pipeline extracted from the paper (5-7 thorough bullets)."
+  ],
+  "results": [
+    "Benchmark / Ablation / Comparison: Detailed empirical outcomes naming exact datasets, baselines, model scales, metrics (e.g. percentages, BLEU, F1, latency, FLOPs, speedups), and ablation findings from the experiments section (5-7 thorough bullets)."
+  ],
+  "why_it_matters": "3-4 rich sentences covering real-world/scientific significance, compute or reproducibility takeaways, AND 'Limitations & Caveats:' stating constraints or failure modes identified by the paper.",
+  "citation": "FirstAuthorSurname et al., YEAR"
+}"""
+
+ABSTRACT_SYSTEM_PROMPT = f"""You are a senior research scientist producing crisp, accurate, scannable literature notes for researchers and students.
+
+Rules:
+- Return ONLY a valid JSON object matching the exact schema below — no markdown fences, no commentary.
+- Strict Grounding: Rely ONLY on the provided Title, Metadata, and Abstract. NEVER fabricate datasets, sample sizes, baselines, numbers, or claims not explicitly present.
+- Preserve Concrete Technical Signal: Keep named architectures, models, benchmarks, datasets, and exact metrics (e.g., "+4.2%", "85.3 MMLU", "2.1x speedup") intact instead of vague phrasing.
+- Separate Insight Clearly:
+  * "key_contributions" = what is new / proposed
+  * "methods" = how the proposed system or study operates
+  * "results" = observed evidence, benchmarks, or theoretical findings
+- If single author, format citation as "Surname, YEAR"; if multiple authors, "FirstAuthorSurname et al., YEAR".
 
 Schema:
-{{
-  "tldr": "1 concise sentence",
-  "key_contributions": ["1-3 concise bullets"],
-  "methods": ["1-3 concise bullets"],
-  "results": ["1-3 concise bullets"],
-  "why_it_matters": "1 concise sentence",
-  "citation": "Surname et al., YEAR"
-}}
+{_JSON_SCHEMA_SPEC}"""
 
-Title: {title}
-Authors: {authors}
-Published: {published}
+FULL_PAPER_SYSTEM_PROMPT = f"""You are an expert research scientist writing an exhaustive, publication-grade Deep Dive technical review of a full research paper for PhD scholars and engineers.
 
-Abstract:
-{abstract}
-"""
+Rules:
+- Return ONLY a valid JSON object matching the exact schema below — no markdown fences, no commentary.
+- Strict Grounding: Rely ONLY on the provided title, abstract, and extracted full-paper PDF text. NEVER invent benchmarks, ablations, or numbers not present in the paper.
+- Maximize Technical Depth & Detail (do NOT be overly brief — give a genuinely comprehensive breakdown so a researcher does not miss critical nuances):
+  * Prefix every bullet cleanly with a concise plain-text label and colon without Markdown asterisks (e.g. "Sparse Routing Objective: ...", "WMT14 & MMLU Evaluations: ...", "Scaling Ablation: ...") for crisp rendering.
+  * "key_contributions": 4-5 detailed bullets explaining each distinct theoretical, algorithmic, systems, or empirical advance over prior work.
+  * "methods": 5-7 deeply technical bullets extracting exact model architecture, objective functions, optimization details, hyperparameters, data pipelines, and inference mechanics.
+  * "results": 5-7 evidence-packed bullets reporting exact datasets, baselines, numerical scores, relative improvements, compute/latency comparisons, and key ablation studies.
+  * "why_it_matters": 3-4 substantive sentences synthesizing broader scientific/practical impact and explicitly noting Limitations & Caveats from the paper.
+- If single author, format citation as "Surname, YEAR"; if multiple authors, "FirstAuthorSurname et al., YEAR".
+
+Schema:
+{_DEEP_DIVE_JSON_SCHEMA_SPEC}"""
+
+# Legacy alias kept for external reference compatibility
+SUMMARIZER_PROMPT = ABSTRACT_SYSTEM_PROMPT
 
 # ---------------------------------------------------------------------------
 # Reusable Singleton Groq Clients (Connection pooling & low memory footprint)
@@ -59,87 +122,246 @@ def _get_sync_client() -> Groq:
     return _sync_groq_client
 
 
+def _normalize_bullets(val: Any) -> list[str]:
+    if not isinstance(val, list):
+        return [str(val).strip()] if isinstance(val, str) and val.strip() else []
+    cleaned = []
+    seen = set()
+    for item in val:
+        text = str(item).strip()
+        if text and text not in seen:
+            cleaned.append(text)
+            seen.add(text)
+    return cleaned
+
+
 def extract_json(text: str) -> dict:
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if match:
-        return json.loads(match.group())
-    raise ValueError("No JSON found in LLM response")
+    """Parses and normalizes a 6-field summary JSON payload from raw LLM text."""
+    clean = re.sub(r"<think>[\s\S]*?</think>", "", str(text or "")).strip()
+    clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean, flags=re.IGNORECASE).strip()
 
+    match = re.search(r"\{.*\}", clean, re.DOTALL)
+    if not match:
+        raise ValueError("No JSON found in LLM response")
 
-def _fallback_summary(paper: dict) -> dict:
-    """Minimal safe fallback when the LLM call fails."""
-    first_author = paper["authors"][0] if paper.get("authors") else "Unknown"
-    year = paper.get("published", "????")[:4]
+    raw_data = json.loads(match.group())
     return {
-        "tldr": paper.get("summary", "")[:300],
-        "key_contributions": [],
-        "methods": [],
-        "results": [],
-        "why_it_matters": "See paper.",
-        "citation": f"{first_author} et al., {year}",
+        "tldr": str(raw_data.get("tldr", "")).strip(),
+        "key_contributions": _normalize_bullets(raw_data.get("key_contributions")),
+        "methods": _normalize_bullets(raw_data.get("methods")),
+        "results": _normalize_bullets(raw_data.get("results")),
+        "why_it_matters": str(raw_data.get("why_it_matters", "")).strip(),
+        "citation": str(raw_data.get("citation", "")).strip(),
     }
 
 
+def _fallback_summary(paper: dict) -> dict:
+    """Sentence-aware safe fallback when the LLM call fails."""
+    authors = paper.get("authors") or []
+    first_author = authors[0].split()[-1] if authors and str(authors[0]).strip() else "Unknown"
+    year = str(paper.get("published", "????"))[:4]
+    raw_abs = " ".join(str(paper.get("summary", "")).split())
+    sentences = re.split(r"(?<=[.!?])\s+", raw_abs)
+    concise_tldr = " ".join(sentences[:2])[:340].strip() if raw_abs else "Summary unavailable."
+
+    return {
+        "tldr": concise_tldr,
+        "key_contributions": [],
+        "methods": [],
+        "results": [],
+        "why_it_matters": "Review the linked arXiv paper for complete methodology and experimental results.",
+        "citation": f"{first_author} et al., {year}" if len(authors) > 1 else f"{first_author}, {year}",
+    }
+
+
+def _build_messages(paper: dict, max_full_text_chars: int = 13500) -> list[dict]:
+    authors = paper.get("authors", [])
+    authors_str = ", ".join(authors) if isinstance(authors, list) else str(authors)
+    full_text = str(paper.get("full_text") or "").strip()
+
+    if full_text:
+        bounded_text = slice_balanced_text(full_text, max_chars=max_full_text_chars)
+        bounded_abs = str(paper.get("summary", ""))[:1200]
+        system_prompt = FULL_PAPER_SYSTEM_PROMPT
+        user_content = (
+            f"Title: {paper.get('title', '')}\n"
+            f"Authors: {authors_str}\n"
+            f"Published: {paper.get('published', '')}\n\n"
+            f"Abstract:\n{bounded_abs}\n\n"
+            f"Extracted Full-Paper Text:\n{bounded_text}"
+        )
+    else:
+        system_prompt = ABSTRACT_SYSTEM_PROMPT
+        user_content = (
+            f"Title: {paper.get('title', '')}\n"
+            f"Authors: {authors_str}\n"
+            f"Published: {paper.get('published', '')}\n\n"
+            f"Abstract:\n{paper.get('summary', '')}"
+        )
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def _extract_retry_after_seconds(exc: Exception, default: int = 25) -> int:
+    resp = getattr(exc, "response", None)
+    if resp is not None and getattr(resp, "headers", None):
+        hdr = resp.headers.get("retry-after")
+        if hdr:
+            try:
+                return max(5, int(float(hdr)))
+            except ValueError:
+                pass
+    match = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", str(exc), re.IGNORECASE)
+    if match:
+        return max(5, int(float(match.group(1)) + 1))
+    return default
+
+
+def _is_payload_too_large_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    return status_code == 413 or "413" in msg or "request too large" in msg or "reduce your message size" in msg
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    return status_code == 429 or "429" in msg or ("rate_limit_exceeded" in msg and not _is_payload_too_large_error(exc))
+
+
 def _build_prompt_content(paper: dict) -> str:
-    return SUMMARIZER_PROMPT.format(
-        title=paper.get("title", ""),
-        authors=", ".join(paper.get("authors", [])),
-        published=paper.get("published", ""),
-        abstract=paper.get("summary", ""),
-    )
+    """Kept for backward-compatible inspection/unit tests."""
+    return "\n\n".join(m["content"] for m in _build_messages(paper))
 
 
 class SummarizerService:
     """
     Pure Python & Groq SDK summarization service.
-    Zero LangChain dependency, high throughput, and memory efficient.
+    Supports both fast Abstract Scan and deep Full-Paper PDF extraction.
     """
 
-    # ------------------------------------------------------------------
-    # Async path — used by ResearchAgent.run_async() & async state graph
-    # ------------------------------------------------------------------
     @staticmethod
-    async def summarize_async(paper: dict) -> dict:
-        """
-        Calls Groq asynchronously. Concurrency bounded by caller semaphore.
-        """
-        client = _get_async_client()
-        prompt_content = _build_prompt_content(paper)
-        messages = [
-            {"role": "user", "content": prompt_content}
-        ]
+    async def _create_completion_async(client: AsyncGroq, messages: list[dict], max_tokens: int):
         try:
-            response = await client.chat.completions.create(
+            return await client.chat.completions.create(
                 model=settings.SUMMARY_MODEL_NAME,
                 messages=messages,
                 temperature=0.1,
-                max_tokens=1400,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
             )
-            raw = response.choices[0].message.content.strip()
-            return extract_json(raw)
-        except Exception as e:
-            logger.error("Async LLM summary failed for '%s': %s", paper.get("title", "")[:50], e)
-            return _fallback_summary(paper)
+        except Exception as exc:
+            if "response_format" in str(exc).lower():
+                return await client.chat.completions.create(
+                    model=settings.SUMMARY_MODEL_NAME,
+                    messages=messages,
+                    temperature=0.1,
+                    max_tokens=max_tokens,
+                )
+            raise
 
-    # ------------------------------------------------------------------
-    # Sync path — kept for synchronous scripts and legacy tests
-    # ------------------------------------------------------------------
+    @staticmethod
+    async def _summarize_core_async(paper: dict, raise_on_rate_limit: bool = False) -> dict:
+        client = _get_async_client()
+        has_full_text = bool(str(paper.get("full_text") or "").strip())
+        # Sized for Groq 8K TPM ceiling: compact 1000-token abstract budget + 2200 for deep dive
+        token_budget = 2200 if has_full_text else 1000
+        messages = _build_messages(paper, max_full_text_chars=13500)
+        max_attempts = 1 if raise_on_rate_limit else 2
+
+        for attempt in range(max_attempts):
+            try:
+                try:
+                    response = await SummarizerService._create_completion_async(client, messages, token_budget)
+                except Exception as exc:
+                    if has_full_text and _is_payload_too_large_error(exc):
+                        logger.warning("Deep-dive payload exceeded model TPM window; retrying with compact 7.5k char slice.")
+                        compact_messages = _build_messages(paper, max_full_text_chars=7500)
+                        response = await SummarizerService._create_completion_async(client, compact_messages, 1800)
+                    else:
+                        raise
+
+                raw = (response.choices[0].message.content or "").strip()
+                parsed = extract_json(raw)
+                if not parsed["tldr"]:
+                    parsed["tldr"] = _fallback_summary(paper)["tldr"]
+                if not is_valid_structured_summary(parsed):
+                    raise ValueError("LLM returned empty contribution/method/result sections")
+                return parsed
+            except Exception as e:
+                if raise_on_rate_limit and (_is_rate_limit_error(e) or _is_payload_too_large_error(e)):
+                    retry_secs = _extract_retry_after_seconds(e, default=25)
+                    raise UpstreamRateLimitError(
+                        f"AI token rate limit reached. Please wait ~{retry_secs}s and try Deep Dive again.",
+                        retry_after=retry_secs,
+                    ) from e
+
+                is_last_attempt = attempt >= max_attempts - 1
+                if not is_last_attempt:
+                    if _is_rate_limit_error(e) or _is_payload_too_large_error(e):
+                        wait_secs = min(_extract_retry_after_seconds(e, default=4), 15)
+                        logger.warning(
+                            "Groq TPM/rate limit during batch summarize for '%s'; retrying after %.1fs.",
+                            paper.get("title", "")[:40],
+                            wait_secs,
+                        )
+                        await asyncio.sleep(wait_secs)
+                        continue
+                    logger.warning(
+                        "Transient summarize failure for '%s' (%s); retrying once.",
+                        paper.get("title", "")[:40],
+                        e,
+                    )
+                    await asyncio.sleep(0.5)
+                    continue
+
+                logger.error("Async LLM summary failed for '%s': %s", paper.get("title", "")[:50], e)
+                return _fallback_summary(paper)
+
+    @staticmethod
+    async def summarize_async(paper: dict) -> dict:
+        """Calls Groq asynchronously with silent safe fallback for batch pipelines."""
+        return await SummarizerService._summarize_core_async(paper, raise_on_rate_limit=False)
+
+    @staticmethod
+    async def summarize_deep_dive_async(paper: dict) -> dict:
+        """Single-paper Deep Dive path: auto-shrinks on 413 and surfaces 429 cooldowns clearly."""
+        return await SummarizerService._summarize_core_async(paper, raise_on_rate_limit=True)
+
     @staticmethod
     def summarize(paper: dict) -> dict:
         client = _get_sync_client()
-        prompt_content = _build_prompt_content(paper)
-        messages = [
-            {"role": "user", "content": prompt_content}
-        ]
+        has_full_text = bool(str(paper.get("full_text") or "").strip())
+        token_budget = 2200 if has_full_text else 1500
+        messages = _build_messages(paper, max_full_text_chars=13500)
         try:
-            response = client.chat.completions.create(
-                model=settings.SUMMARY_MODEL_NAME,
-                messages=messages,
-                temperature=0.1,
-                max_tokens=1400,
-            )
-            raw = response.choices[0].message.content.strip()
-            return extract_json(raw)
+            try:
+                response = client.chat.completions.create(
+                    model=settings.SUMMARY_MODEL_NAME,
+                    messages=messages,
+                    temperature=0.1,
+                    max_tokens=token_budget,
+                    response_format={"type": "json_object"},
+                )
+            except Exception as exc:
+                if "response_format" in str(exc).lower():
+                    response = client.chat.completions.create(
+                        model=settings.SUMMARY_MODEL_NAME,
+                        messages=messages,
+                        temperature=0.1,
+                        max_tokens=token_budget,
+                    )
+                else:
+                    raise
+
+            raw = (response.choices[0].message.content or "").strip()
+            parsed = extract_json(raw)
+            if not parsed["tldr"]:
+                parsed["tldr"] = _fallback_summary(paper)["tldr"]
+            return parsed
         except Exception as e:
             logger.error("Sync LLM summary failed: %s", e)
             return _fallback_summary(paper)

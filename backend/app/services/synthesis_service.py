@@ -1,6 +1,6 @@
 """
-Phase 3: Cross-Document Synthesis ("Meta-Reviewer Agent")
-==========================================================
+Cross-Document Synthesis ("Meta-Reviewer Agent")
+=================================================
 Takes a set of retrieved and summarized research papers and performs
 cross-document reasoning to generate an executive synthesis:
   - Executive Summary: Broad landscape and problem formulation
@@ -39,24 +39,24 @@ class SynthesisResult(TypedDict):
 
 SYNTHESIS_SYSTEM_PROMPT = """\
 You are an elite AI research scientist and meta-reviewer synthesizing academic literature.
-You will be provided with a research topic/query and a set of analyzed arXiv papers (including their TL;DRs, methods, and key findings).
+You will be provided with a research topic/query and a set of analyzed arXiv papers (including their TL;DRs, key contributions, methods, and key findings).
 
 Your objective is to conduct a CROSS-DOCUMENT COMPARATIVE SYNTHESIS across these papers.
-Do NOT simply repeat each paper one by one. You must analyze relationships, contrast methodologies, and identify consensus.
-
 Rules:
 - Return ONLY valid JSON — no markdown fences, no explanatory text.
+- Reference papers concretely by short title or first-author citation when drawing comparisons or contrasts (never invent papers or metrics not in the input).
+- Do NOT simply summarize each paper one by one; analyze patterns, methodological trade-offs, and shared open gaps.
 - Follow this exact schema:
 {
-  "executive_summary": "2-3 dense, authoritative sentences summarizing the collective state of the research for this query.",
+  "executive_summary": "2-3 authoritative sentences synthesizing the collective state of research for this query.",
   "consensus": [
-    "1-3 concrete bullet points detailing where the papers agree, shared empirical findings, or converging architectural paradigms."
+    "2-3 concrete bullet points detailing where multiple studies agree, shared empirical patterns, or converging techniques."
   ],
   "contrasts": [
-    "1-3 concrete bullet points highlighting key trade-offs, methodological divergences (e.g. latency vs accuracy, parameter scaling vs efficiency), or conflicting results."
+    "2-3 concrete bullet points contrasting specific papers' approaches, assumptions, compute/accuracy trade-offs, or benchmark outcomes."
   ],
   "open_gaps": [
-    "1-3 concrete bullet points identifying unresolved research questions, shared limitations, or critical next frontiers."
+    "2-3 concrete bullet points identifying unresolved questions, shared limitations, or critical next research steps."
   ]
 }
 """
@@ -145,11 +145,14 @@ def _format_papers_for_prompt(papers: list, query: str) -> str:
 
     for idx, p in enumerate(papers, start=1):
         summary = p.get("summary", {}) if isinstance(p.get("summary"), dict) else {}
-        lines.append(f"\n--- Paper {idx}: {p.get('title', 'Untitled')} ---")
+        source_tag = "Full PDF" if p.get("analysis_source") == "full_pdf" else "Abstract"
+        lines.append(f"\n--- Paper {idx}: {p.get('title', 'Untitled')} [{source_tag}] ---")
         lines.append(f"Authors: {', '.join(p.get('authors', []))}")
         lines.append(f"Published: {p.get('published', 'N/A')} | Category: {p.get('category', 'N/A')}")
         if summary.get("tldr"):
             lines.append(f"TL;DR: {summary['tldr']}")
+        if summary.get("key_contributions"):
+            lines.append(f"Key Contributions: {'; '.join(summary['key_contributions'])}")
         if summary.get("methods"):
             lines.append(f"Methods: {'; '.join(summary['methods'])}")
         if summary.get("results"):
@@ -180,16 +183,30 @@ class SynthesisService:
 
         try:
             model_name = settings.SYNTHESIS_MODEL_NAME
-            response = await client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": SYNTHESIS_SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt_content},
-                ],
-                temperature=0.2,
-                max_tokens=1000,
-            )
-            raw = response.choices[0].message.content.strip()
+            messages = [
+                {"role": "system", "content": SYNTHESIS_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt_content},
+            ]
+            try:
+                response = await client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    temperature=0.2,
+                    max_tokens=1300,
+                    response_format={"type": "json_object"},
+                )
+            except Exception as exc:
+                if "response_format" in str(exc).lower():
+                    response = await client.chat.completions.create(
+                        model=model_name,
+                        messages=messages,
+                        temperature=0.2,
+                        max_tokens=1300,
+                    )
+                else:
+                    raise
+
+            raw = (response.choices[0].message.content or "").strip()
             synthesis = _extract_synthesis_json(raw)
             logger.info("Successfully generated cross-document synthesis for query='%s'", query[:60])
             return synthesis

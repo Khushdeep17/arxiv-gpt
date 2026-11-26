@@ -1,5 +1,6 @@
 import os
 import logging
+import re
 import unicodedata
 from datetime import datetime
 from xml.sax.saxutils import escape
@@ -52,6 +53,21 @@ class PDFService:
 
         # Escape XML/HTML special chars for ReportLab Paragraph
         return escape(text)
+
+    @staticmethod
+    def _format_rich_text(text):
+        """
+        Escapes unsafe markup via _normalize_text and renders Markdown **bold**
+        and plain 'Label: body' bullet headings cleanly as ReportLab <b> tags.
+        """
+        safe = PDFService._normalize_text(text)
+        if "**" in safe:
+            safe = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", safe)
+        elif ":" in safe and not safe.startswith("<b>"):
+            m = re.match(r"^([^:\n]{2,56}:)\s+([\s\S]+)$", safe)
+            if m:
+                safe = f"<b>{m.group(1)}</b> {m.group(2)}"
+        return safe
 
     @staticmethod
     def _header_footer(canvas, doc):
@@ -158,7 +174,7 @@ class PDFService:
 
             story.append(Spacer(1, 18))
 
-            # ---------- SYNTHESIS / META-REVIEW (Phase 3) ----------
+            # ---------- SYNTHESIS / META-REVIEW ----------
             if synthesis and isinstance(synthesis, dict):
                 story.append(
                     Paragraph(
@@ -246,7 +262,7 @@ class PDFService:
                 if summary.get("tldr"):
                     story.append(
                         Paragraph(
-                            f"<b>TL;DR:</b> {PDFService._normalize_text(summary['tldr'])}",
+                            f"<b>TL;DR:</b> {PDFService._format_rich_text(summary['tldr'])}",
                             tldr_style
                         )
                     )
@@ -258,7 +274,7 @@ class PDFService:
                         story.append(
                             ListFlowable(
                                 [
-                                    Paragraph(PDFService._normalize_text(x), bullet_style)
+                                    Paragraph(PDFService._format_rich_text(x), bullet_style)
                                     for x in items
                                 ],
                                 bulletType="bullet",
@@ -273,7 +289,7 @@ class PDFService:
                 if summary.get("why_it_matters"):
                     story.append(
                         Paragraph(
-                            f"<b>Why it matters:</b> {PDFService._normalize_text(summary['why_it_matters'])}",
+                            f"<b>Why it matters:</b> {PDFService._format_rich_text(summary['why_it_matters'])}",
                             styles["Normal"]
                         )
                     )

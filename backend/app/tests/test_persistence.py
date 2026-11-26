@@ -411,17 +411,26 @@ class TestPersistence(unittest.TestCase):
         # Case A: generate_pdf=False
         result_no_pdf, pdf_no = ResearchAgent.run("shape query", max_results=1, generate_pdf=False, db=self.db)
         self.assertIsNone(pdf_no)
-        self.assertIn("search_id", result_no_pdf)       # Phase 5: session identifier
+        self.assertIn("search_id", result_no_pdf)
         self.assertIn("papers", result_no_pdf)
         self.assertIn("query", result_no_pdf)
-        self.assertIn("optimized_query", result_no_pdf)   # Phase 2: new field
-        self.assertIn("synthesis", result_no_pdf)         # Phase 3: cross-document synthesis
-        self.assertIn("execution_trace", result_no_pdf)   # Phase 4: state machine execution trace
+        self.assertIn("optimized_query", result_no_pdf)
+        self.assertIn("synthesis", result_no_pdf)
+        self.assertIn("execution_trace", result_no_pdf)
         self.assertEqual(result_no_pdf["query"], "shape query")
         self.assertEqual(len(result_no_pdf["papers"]), 1)
 
         paper_obj = result_no_pdf["papers"][0]
-        expected_paper_keys = {"title", "authors", "published", "category", "url", "summary"}
+        expected_paper_keys = {
+            "title",
+            "authors",
+            "published",
+            "category",
+            "url",
+            "summary",
+            "abstract",
+            "analysis_source",
+        }
         self.assertEqual(set(paper_obj.keys()), expected_paper_keys)
 
         expected_summary_keys = {"tldr", "key_contributions", "methods", "results", "why_it_matters", "citation"}
@@ -430,8 +439,201 @@ class TestPersistence(unittest.TestCase):
         # Case B: generate_pdf=True
         result_with_pdf, pdf_yes = ResearchAgent.run("shape query", max_results=1, generate_pdf=True, db=self.db)
         self.assertEqual(pdf_yes, "report_shape_test.pdf")
-        # Phase 5: search_id now also in response
         self.assertEqual(set(result_with_pdf.keys()), {"search_id", "papers", "query", "optimized_query", "synthesis", "execution_trace"})
+
+    def test_recent_searches_timestamp_includes_utc_timezone(self):
+        test_user_id = uuid.uuid4()
+        from app.models.db_models import User
+        from app.core.security import hash_password
+
+        user = User(
+            id=test_user_id,
+            email="tz_test@example.com",
+            hashed_password=hash_password("Password123!"),
+            is_active=True,
+        )
+        self.db.add(user)
+        self.db.commit()
+
+        PersistenceService.record_search(
+            db=self.db,
+            query="timezone iso test",
+            max_results=1,
+            enriched_papers=[],
+            user_id=test_user_id,
+        )
+        recent = PersistenceService.get_recent_searches(self.db, user_id=test_user_id, limit=1)
+        self.assertEqual(len(recent), 1)
+        self.assertTrue(recent[0]["timestamp"].endswith("+00:00"))
+
+    @patch("app.services.arxiv_service.ArxivService.fetch_papers_async")
+    @patch("app.services.summarizer_service.SummarizerService.summarize_async")
+    def test_degraded_fallback_summary_not_poisoned_and_heals_legacy_empty_row(
+        self, mock_summarize_async, mock_fetch_async
+    ):
+        # 1. Poisoned empty DB row should be bypassed and overwritten when fresh LLM succeeds
+        paper_url = "https://arxiv.org/pdf/2211.12853v2"
+        paper = Paper(
+            title="BAD-NeRF",
+            url=paper_url,
+            arxiv_id="2211.12853",
+            authors=["Peng Wang"],
+        )
+        self.db.add(paper)
+        self.db.flush()
+
+        PersistenceService.save_summary(
+            self.db,
+            paper_id=paper.id,
+            summary_data={
+                "tldr": "Old degraded abstract stub.",
+                "key_contributions": [],
+                "methods": [],
+                "results": [],
+                "why_it_matters": "Review the linked arXiv paper for complete methodology and experimental results.",
+                "citation": "Wang et al., 2022",
+            },
+        )
+        self.db.commit()
+
+        mock_fetch_async.return_value = (
+            [{
+                "title": "BAD-NeRF",
+                "url": paper_url,
+                "authors": ["Peng Wang"],
+                "published": "2022-11-23",
+                "category": "cs.CV",
+                "summary": "Raw abstract",
+            }],
+            '("NeRF") AND (cat:cs.CV)',
+        )
+        mock_summarize_async.return_value = {
+            "tldr": "Fresh structured BAD-NeRF summary.",
+            "key_contributions": ["Joint bundle adjustment for motion-blurred NeRFs"],
+            "methods": ["Physical camera trajectory optimization"],
+            "results": ["+4.1 dB PSNR on real deblur benchmarks"],
+            "why_it_matters": "Enables crisp 3D reconstruction from blurry handheld shots.",
+            "citation": "Wang et al., 2022",
+        }
+
+        result, _ = ResearchAgent.run("Neural Radiance Fields", max_results=1, db=self.db)
+        self.assertEqual(mock_summarize_async.call_count, 1)
+        self.assertEqual(result["papers"][0]["summary"]["tldr"], "Fresh structured BAD-NeRF summary.")
+
+        # 2. Recording a fallback stub must NOT write into Summary cache
+        fallback_paper = {
+            "title": "Transient Rate Limited Paper",
+            "url": "https://arxiv.org/pdf/2501.55555v1",
+            "authors": ["Jane Doe"],
+            "summary": {
+                "tldr": "Fallback truncated abstract.",
+                "key_contributions": [],
+                "methods": [],
+                "results": [],
+                "why_it_matters": "Review the linked arXiv paper for complete methodology and experimental results.",
+                "citation": "Doe et al., 2025",
+            },
+        }
+        PersistenceService.record_search(
+            db=self.db,
+            query="fallback guard test",
+            max_results=1,
+            enriched_papers=[fallback_paper],
+        )
+        created = PersistenceService.find_paper(self.db, url=fallback_paper["url"])
+        self.assertIsNotNone(created)
+        self.assertIsNone(PersistenceService.get_cached_summary(self.db, paper_id=created.id))
+
+    def test_alembic_migrations_upgrade_end_to_end_and_clean_degraded_rows(self):
+        import tempfile
+        from alembic import command
+        from alembic.config import Config
+        from sqlalchemy import create_engine, inspect, text
+        from app.core.config import settings
+
+        backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        ini_path = os.path.join(backend_dir, "alembic.ini")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = os.path.join(tmpdir, "mig_test.db").replace("\\", "/")
+            db_url = f"sqlite:///{tmp_db}"
+            cfg = Config(ini_path)
+
+            with patch.object(settings, "DATABASE_URL", db_url):
+                # Step 1: Migrate up to h8d94e67f525 (right before our hardening migration)
+                command.upgrade(cfg, "h8d94e67f525")
+
+                # Seed sample data: user with avatar_url, search, valid summary & degraded fallback summary
+                eng = create_engine(db_url)
+                with eng.begin() as conn:
+                    uid = str(uuid.uuid4())
+                    pid = str(uuid.uuid4())
+                    bad_pid = str(uuid.uuid4())
+                    sid_good = str(uuid.uuid4())
+                    sid_bad = str(uuid.uuid4())
+                    now_str = "2026-11-26 10:00:00"
+                    conn.execute(
+                        text(
+                            "INSERT INTO users (id, email, hashed_password, avatar_url, is_active, created_at, updated_at) "
+                            "VALUES (:id, 'mig@example.com', 'hash', 'https://old/avatar.png', 1, :dt, :dt)"
+                        ),
+                        {"id": uid, "dt": now_str},
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT INTO papers (id, arxiv_id, title, authors, url, created_at, updated_at) "
+                            "VALUES (:id, '2501.00001', 'Good Paper', '[\"A\"]', 'https://arxiv.org/pdf/2501.00001', :dt, :dt)"
+                        ),
+                        {"id": pid, "dt": now_str},
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT INTO papers (id, arxiv_id, title, authors, url, created_at, updated_at) "
+                            "VALUES (:id, '2501.00002', 'Bad Paper', '[\"B\"]', 'https://arxiv.org/pdf/2501.00002', :dt, :dt)"
+                        ),
+                        {"id": bad_pid, "dt": now_str},
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT INTO summaries (id, paper_id, model_name, prompt_version, tldr, key_contributions, methods, results, why_it_matters, citation, created_at) "
+                            "VALUES (:id, :pid, 'm', 'v2.0', 'Good TLDR', '[\"C1\"]', '[\"M1\"]', '[\"R1\"]', 'Strong impact', 'A, 2025', :dt)"
+                        ),
+                        {"id": sid_good, "pid": pid, "dt": now_str},
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT INTO summaries (id, paper_id, model_name, prompt_version, tldr, key_contributions, methods, results, why_it_matters, citation, created_at) "
+                            "VALUES (:id, :pid, 'm', 'v2.0', 'Fallback TLDR', '[]', '[]', '[]', 'Review the linked arXiv paper for complete methodology and experimental results.', 'B, 2025', :dt)"
+                        ),
+                        {"id": sid_bad, "pid": bad_pid, "dt": now_str},
+                    )
+                eng.dispose()
+
+                # Step 2: Upgrade to head (i9e05f78a636)
+                command.upgrade(cfg, "head")
+
+                eng2 = create_engine(db_url)
+                insp = inspect(eng2)
+                user_cols = {c["name"] for c in insp.get_columns("users")}
+                self.assertNotIn("avatar_url", user_cols)
+
+                search_idx_names = {idx["name"] for idx in insp.get_indexes("searches")}
+                self.assertIn("idx_searches_user_pinned_created", search_idx_names)
+
+                saved_idx_names = {idx["name"] for idx in insp.get_indexes("saved_papers")}
+                self.assertIn("idx_saved_papers_user_saved_at", saved_idx_names)
+
+                saved_col_map = {c["name"]: c for c in insp.get_columns("saved_papers")}
+                self.assertFalse(saved_col_map["user_id"]["nullable"])
+
+                with eng2.connect() as conn:
+                    remaining_summaries = conn.execute(text("SELECT tldr FROM summaries")).fetchall()
+                    self.assertEqual([r[0] for r in remaining_summaries], ["Good TLDR"])
+                eng2.dispose()
+
+                # Step 3: Verify clean downgrade -> re-upgrade cycle
+                command.downgrade(cfg, "h8d94e67f525")
+                command.upgrade(cfg, "head")
 
 
 if __name__ == "__main__":

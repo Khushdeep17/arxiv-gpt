@@ -1,6 +1,7 @@
 import re
 import uuid
 import logging
+from datetime import datetime, timezone
 from typing import List, Dict, Optional, Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -10,8 +11,37 @@ from app.models.db_models import Paper, Summary, Search, SearchPaper, SavedPaper
 
 logger = logging.getLogger(__name__)
 
+
+def _format_utc_iso(dt: Optional[datetime]) -> str:
+    """Return a timezone-aware UTC ISO-8601 string so clients format into local time (e.g. IST)."""
+    if not dt:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat()
+
 ARXIV_ID_PATTERN = re.compile(r"(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?)", re.IGNORECASE)
 OLD_ARXIV_ID_PATTERN = re.compile(r"(?:abs|pdf)/([a-z\-]+(?:\.[A-Z]{2})?/[0-9]{7}(?:v[0-9]+)?)", re.IGNORECASE)
+
+
+def _is_fallback_summary(summary_obj: Dict[str, Any]) -> bool:
+    """Detects degraded fallback stubs so failed LLM calls never poison the Postgres Summary cache."""
+    if not isinstance(summary_obj, dict):
+        return True
+    has_structured = bool(
+        summary_obj.get("key_contributions")
+        or summary_obj.get("methods")
+        or summary_obj.get("results")
+    )
+    if has_structured:
+        return False
+    why_text = str(summary_obj.get("why_it_matters") or "").strip()
+    return why_text in (
+        "Review the linked arXiv paper for complete methodology and experimental results.",
+        "See paper.",
+    )
 
 
 class PersistenceService:
@@ -67,13 +97,21 @@ class PersistenceService:
         paper = PersistenceService.find_paper(db, url=url, arxiv_id=arxiv_id)
 
         if paper:
-            # Update fields if new metadata is more complete
+            # Backfill missing metadata cleanly if newer fetch provides richer info
             if not paper.arxiv_id and arxiv_id:
                 paper.arxiv_id = arxiv_id
-            if not paper.abstract and paper_data.get("summary"):
-                abstract_text = paper_data.get("summary")
-                if isinstance(abstract_text, str):
-                    paper.abstract = abstract_text
+            if (not paper.title or paper.title == "Untitled") and paper_data.get("title"):
+                paper.title = str(paper_data["title"]).strip()[:512]
+            if not paper.authors and paper_data.get("authors"):
+                paper.authors = paper_data["authors"]
+            if not paper.published and paper_data.get("published"):
+                paper.published = paper_data["published"]
+            if not paper.category and paper_data.get("category"):
+                paper.category = paper_data["category"]
+            if not paper.abstract:
+                raw_abs = paper_data.get("abstract") or paper_data.get("summary")
+                if isinstance(raw_abs, str) and raw_abs.strip():
+                    paper.abstract = raw_abs
             return paper
 
         # Create fresh canonical paper record
@@ -219,13 +257,18 @@ class PersistenceService:
                 paper = PersistenceService.get_or_create_paper(db, paper_dict)
 
                 summary_obj = paper_dict.get("summary")
-                if isinstance(summary_obj, dict):
+                if isinstance(summary_obj, dict) and not _is_fallback_summary(summary_obj):
+                    prompt_ver = (
+                        f"{settings.SUMMARY_PROMPT_VERSION}-full"
+                        if paper_dict.get("analysis_source") == "full_pdf"
+                        else settings.SUMMARY_PROMPT_VERSION
+                    )
                     PersistenceService.save_summary(
                         db=db,
                         paper_id=paper.id,
                         summary_data=summary_obj,
                         model_name=settings.SUMMARY_MODEL_NAME,
-                        prompt_version=settings.SUMMARY_PROMPT_VERSION,
+                        prompt_version=prompt_ver,
                     )
 
                 search_paper = SearchPaper(
@@ -243,6 +286,63 @@ class PersistenceService:
             db.rollback()
             logger.error(f"Failed to record search in database: {e}")
             raise
+
+    @staticmethod
+    def _summary_to_dict(summary_row: Summary) -> Dict[str, Any]:
+        return {
+            "tldr": summary_row.tldr,
+            "key_contributions": summary_row.key_contributions,
+            "methods": summary_row.methods,
+            "results": summary_row.results,
+            "why_it_matters": summary_row.why_it_matters,
+            "citation": summary_row.citation,
+        }
+
+    @staticmethod
+    def _resolve_paper_summaries(p: Paper) -> tuple[Optional[Dict[str, Any]], str, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """
+        Resolves newest primary summary plus optional abstract/full-PDF versions from Paper.summaries
+        deterministically so the UI can toggle between Abstract Scan and Deep Dive at zero extra cost.
+        """
+        if not p.summaries:
+            return None, "abstract", None, None
+
+        # Sort newest first so multiple prompt versions resolve deterministically
+        ordered = sorted(
+            p.summaries,
+            key=lambda s: s.created_at or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        )
+
+        full_ver = f"{settings.SUMMARY_PROMPT_VERSION}-full"
+        abs_ver = settings.SUMMARY_PROMPT_VERSION
+
+        def _is_meaningful(row: Summary) -> bool:
+            return bool(row.key_contributions or row.methods or row.results)
+
+        full_match = (
+            next((s for s in ordered if s.model_name == settings.SUMMARY_MODEL_NAME and s.prompt_version == full_ver and _is_meaningful(s)), None)
+            or next((s for s in ordered if str(s.prompt_version).endswith("-full") and _is_meaningful(s)), None)
+            or next((s for s in ordered if str(s.prompt_version).endswith("-full")), None)
+        )
+
+        abs_match = (
+            next((s for s in ordered if s.model_name == settings.SUMMARY_MODEL_NAME and s.prompt_version == abs_ver and _is_meaningful(s)), None)
+            or next((s for s in ordered if not str(s.prompt_version).endswith("-full") and _is_meaningful(s)), None)
+            or next((s for s in ordered if not str(s.prompt_version).endswith("-full")), None)
+        )
+
+        full_dict = PersistenceService._summary_to_dict(full_match) if full_match else None
+        abs_dict = PersistenceService._summary_to_dict(abs_match) if abs_match else None
+
+        if full_dict is not None:
+            return full_dict, "full_pdf", abs_dict, full_dict
+        if abs_dict is not None:
+            return abs_dict, "abstract", abs_dict, None
+
+        fallback_dict = PersistenceService._summary_to_dict(ordered[0])
+        fallback_src = "full_pdf" if str(ordered[0].prompt_version).endswith("-full") else "abstract"
+        return fallback_dict, fallback_src, (None if fallback_src == "full_pdf" else fallback_dict), (fallback_dict if fallback_src == "full_pdf" else None)
 
     @staticmethod
     def get_recent_searches(
@@ -278,23 +378,7 @@ class PersistenceService:
             papers_list = []
             for sp in s.search_papers:
                 p = sp.paper
-                # Find matching summary for current model version or most recent
-                summary_data = None
-                if p.summaries:
-                    exact_match = next(
-                        (sum_item for sum_item in p.summaries
-                         if sum_item.model_name == settings.SUMMARY_MODEL_NAME
-                         and sum_item.prompt_version == settings.SUMMARY_PROMPT_VERSION),
-                        p.summaries[0]
-                    )
-                    summary_data = {
-                        "tldr": exact_match.tldr,
-                        "key_contributions": exact_match.key_contributions,
-                        "methods": exact_match.methods,
-                        "results": exact_match.results,
-                        "why_it_matters": exact_match.why_it_matters,
-                        "citation": exact_match.citation,
-                    }
+                summary_data, analysis_source, abs_summary, full_summary = PersistenceService._resolve_paper_summaries(p)
 
                 papers_list.append({
                     "id": sp.rank,
@@ -303,6 +387,10 @@ class PersistenceService:
                     "published": p.published or "",
                     "category": p.category or "",
                     "url": p.url,
+                    "abstract": p.abstract or "",
+                    "analysis_source": analysis_source,
+                    "abstract_summary": abs_summary,
+                    "full_summary": full_summary,
                     "summary": summary_data or {
                         "tldr": "",
                         "key_contributions": [],
@@ -319,7 +407,7 @@ class PersistenceService:
                 "title": s.title or s.query,
                 "is_pinned": bool(s.is_pinned),
                 "optimized_query": s.optimized_query,
-                "timestamp": s.created_at.strftime("%Y-%m-%d %H:%M:%S") if s.created_at else "",
+                "timestamp": _format_utc_iso(s.created_at),
                 "pdf_filename": s.pdf_filename,
                 "synthesis": s.synthesis,
                 "papers": papers_list,
@@ -357,7 +445,7 @@ class PersistenceService:
                 "query": search.query,
                 "title": search.title or search.query,
                 "is_pinned": bool(search.is_pinned),
-                "timestamp": search.created_at.strftime("%Y-%m-%d %H:%M:%S") if search.created_at else "",
+                "timestamp": _format_utc_iso(search.created_at),
                 "pdf_filename": search.pdf_filename,
                 "synthesis": search.synthesis,
             }
@@ -469,12 +557,17 @@ class PersistenceService:
         paper = PersistenceService.get_or_create_paper(db, paper_dict)
         summary_obj = paper_dict.get("summary")
         if isinstance(summary_obj, dict):
+            prompt_ver = (
+                f"{settings.SUMMARY_PROMPT_VERSION}-full"
+                if paper_dict.get("analysis_source") == "full_pdf"
+                else settings.SUMMARY_PROMPT_VERSION
+            )
             PersistenceService.save_summary(
                 db=db,
                 paper_id=paper.id,
                 summary_data=summary_obj,
                 model_name=settings.SUMMARY_MODEL_NAME,
-                prompt_version=settings.SUMMARY_PROMPT_VERSION,
+                prompt_version=prompt_ver,
             )
 
         existing = db.scalar(
@@ -488,15 +581,22 @@ class PersistenceService:
             db.delete(existing)
             db.commit()
             return {"is_saved": False, "paper_id": str(paper.id), "url": paper.url}
-        else:
-            saved = SavedPaper(
-                user_id=user_id,
-                paper_id=paper.id,
-                notes=notes,
-            )
-            db.add(saved)
+
+        from sqlalchemy.exc import IntegrityError
+        saved = SavedPaper(
+            user_id=user_id,
+            paper_id=paper.id,
+            notes=notes,
+        )
+        try:
+            with db.begin_nested():
+                db.add(saved)
+                db.flush()
             db.commit()
-            return {"is_saved": True, "paper_id": str(paper.id), "url": paper.url}
+        except IntegrityError:
+            # Handle concurrent duplicate bookmark click idempotently without raising 500
+            db.rollback()
+        return {"is_saved": True, "paper_id": str(paper.id), "url": paper.url}
 
     @staticmethod
     def remove_saved_paper(
@@ -551,22 +651,7 @@ class PersistenceService:
             if not p:
                 continue
 
-            summary_data = None
-            if p.summaries:
-                exact_match = next(
-                    (s for s in p.summaries
-                     if s.model_name == settings.SUMMARY_MODEL_NAME
-                     and s.prompt_version == settings.SUMMARY_PROMPT_VERSION),
-                    p.summaries[0],
-                )
-                summary_data = {
-                    "tldr": exact_match.tldr,
-                    "key_contributions": exact_match.key_contributions,
-                    "methods": exact_match.methods,
-                    "results": exact_match.results,
-                    "why_it_matters": exact_match.why_it_matters,
-                    "citation": exact_match.citation,
-                }
+            summary_data, analysis_source, abs_summary, full_summary = PersistenceService._resolve_paper_summaries(p)
 
             results.append({
                 "saved_id": str(sp.id),
@@ -576,9 +661,13 @@ class PersistenceService:
                 "published": p.published or "",
                 "category": p.category or "",
                 "url": p.url,
+                "abstract": p.abstract or "",
+                "analysis_source": analysis_source,
+                "abstract_summary": abs_summary,
+                "full_summary": full_summary,
                 "arxiv_id": p.arxiv_id or PersistenceService.extract_arxiv_id(p.url),
                 "notes": sp.notes,
-                "saved_at": sp.saved_at.strftime("%Y-%m-%d %H:%M:%S") if sp.saved_at else "",
+                "saved_at": _format_utc_iso(sp.saved_at),
                 "summary": summary_data or {
                     "tldr": "",
                     "key_contributions": [],

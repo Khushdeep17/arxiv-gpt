@@ -53,6 +53,16 @@ export function AuthProvider({ children }) {
       });
   }, []);
 
+  // Sync React auth state whenever Axios interceptor clears an expired/invalid token
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setToken(null);
+      setUser(null);
+    };
+    window.addEventListener("auth:unauthorized", handleUnauthorized);
+    return () => window.removeEventListener("auth:unauthorized", handleUnauthorized);
+  }, []);
+
   // ---------------------------------------------------------------
   // login — calls POST /auth/login, persists token, hydrates user.
   // Returns { user } on success.

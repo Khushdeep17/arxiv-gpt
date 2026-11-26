@@ -25,14 +25,18 @@ API.interceptors.request.use((config) => {
   return config;
 });
 
-// Response interceptor: automatically clear token on 401 Unauthorized so user isn't stuck with an expired token
+// Response interceptor: automatically clear token on 401 Unauthorized and notify AuthContext
 API.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response && error.response.status === 401) {
       const url = error.config?.url || "";
       if (!url.includes("/auth/login") && !url.includes("/auth/register")) {
+        const hadToken = Boolean(tokenStorage.get());
         tokenStorage.clear();
+        if (hadToken && typeof window !== "undefined") {
+          window.dispatchEvent(new Event("auth:unauthorized"));
+        }
       }
     }
     return Promise.reject(error);
@@ -108,16 +112,38 @@ export const subscribeToJobStream = (jobId, onProgress, onComplete, onError) => 
     }
   });
 
-  eventSource.addEventListener("error", (e) => {
+  eventSource.addEventListener("error", async (e) => {
     if (isDone) return;
-    try {
-      const data = e.data ? JSON.parse(e.data) : null;
-      onError(data || { error: "Connection interrupted" });
-    } catch {
-      onError({ error: "Connection interrupted" });
-    } finally {
-      eventSource.close();
+    isDone = true;
+    eventSource.close();
+
+    // Server-emitted named `event: error` contains structured JSON payload
+    if (e.data) {
+      try {
+        const data = JSON.parse(e.data);
+        onError(data || { error: "Research job failed" });
+      } catch {
+        onError({ error: "Research job failed" });
+      }
+      return;
     }
+
+    // Native EventSource network interruption: check job status once to recover completed results
+    try {
+      const statusRes = await getJobStatus(jobId);
+      const job = statusRes?.data;
+      if (job?.status === "COMPLETED") {
+        onComplete(job);
+        return;
+      }
+      if (job?.status === "FAILED") {
+        onError({ error: job.error || job.message || "Research job failed" });
+        return;
+      }
+    } catch {
+      // Fall through to connection interrupted error
+    }
+    onError({ error: "Connection interrupted" });
   });
 
   return () => {
@@ -134,6 +160,9 @@ export const synthesizePapers = (data) =>
 
 export const generatePdfReport = (data) =>
   API.post("/api/v1/research/pdf", data);
+
+export const deepDivePaper = (data) =>
+  API.post("/api/v1/research/deep-dive", data);
 
 export const fetchHistory = () =>
   API.get("/history");
@@ -169,6 +198,29 @@ export const downloadPdfUrl = (filename) => {
 
 export const downloadPdfBlob = async (filename, suggestedName) => {
   const url = downloadPdfUrl(filename);
+
+  // Resolve target storage (S3 presigned URL vs local FileResponse) via same-API JSON
+  // check to avoid cross-origin redirect Origin:null tainting in browser fetch().
+  const resolveResponse = await fetch(`${url}&resolve=true`);
+  if (!resolveResponse.ok) {
+    throw new Error(`Failed to download PDF (${resolveResponse.status})`);
+  }
+
+  const contentType = resolveResponse.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    const meta = await resolveResponse.json();
+    if (meta.storage === "s3" && meta.download_url) {
+      const a = document.createElement("a");
+      a.href = meta.download_url;
+      a.rel = "noopener noreferrer";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
+    }
+  }
+
+  // Local disk fallback (direct response without cross-origin redirect)
   const response = await fetch(url);
   if (!response.ok) {
     throw new Error(`Failed to download PDF (${response.status})`);

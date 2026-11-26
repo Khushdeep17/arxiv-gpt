@@ -126,6 +126,18 @@ describe("formatApiError", () => {
     expect(getRetryAfterSeconds({ response: { headers: { "retry-after": "invalid" } } })).toBeNull();
   });
 
+  test("surfaces upstream gateway detail for 502-504 errors", () => {
+    const error = {
+      response: {
+        status: 502,
+        data: { detail: "Could not download or extract text from this arXiv PDF right now." },
+      },
+    };
+    expect(formatApiError(error)).toBe(
+      "Could not download or extract text from this arXiv PDF right now."
+    );
+  });
+
   test("uses fallback message when no specific detail is available", () => {
     const error = {
       response: {

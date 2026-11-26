@@ -22,7 +22,7 @@ class ResearchAgent:
     """
 
     # ------------------------------------------------------------------
-    # ✅ Phase 4: Autonomous State Machine & Research Graph execution
+    # Autonomous State Machine & Research Graph execution
     # ------------------------------------------------------------------
     @staticmethod
     async def run_async(
@@ -33,6 +33,9 @@ class ResearchAgent:
         db: Optional[Session] = None,
         user_id: Optional[uuid.UUID] = None,
         on_stage: Optional[Any] = None,
+        sort_by: str = "relevance",
+        date_range: str = "all",
+        analysis_mode: str = "abstract",
     ):
         """
         Executes the autonomous ResearchGraph:
@@ -51,6 +54,9 @@ class ResearchAgent:
             db=db,
             user_id=user_id,
             on_stage=on_stage,
+            sort_by=sort_by,
+            date_range=date_range,
+            analysis_mode=analysis_mode,
         )
 
         return {
@@ -74,6 +80,9 @@ class ResearchAgent:
         generate_synthesis: bool = False,
         db: Optional[Session] = None,
         user_id: Optional[uuid.UUID] = None,
+        sort_by: str = "relevance",
+        date_range: str = "all",
+        analysis_mode: str = "abstract",
     ):
         """
         Synchronous wrapper around run_async.
@@ -90,14 +99,21 @@ class ResearchAgent:
                     future = pool.submit(
                         asyncio.run,
                         ResearchAgent.run_async(
-                            query, max_results, generate_pdf, generate_synthesis, db, user_id
+                            query, max_results, generate_pdf, generate_synthesis, db, user_id,
+                            sort_by=sort_by, date_range=date_range, analysis_mode=analysis_mode
                         ),
                     )
                     return future.result()
             return loop.run_until_complete(
-                ResearchAgent.run_async(query, max_results, generate_pdf, generate_synthesis, db, user_id)
+                ResearchAgent.run_async(
+                    query, max_results, generate_pdf, generate_synthesis, db, user_id,
+                    sort_by=sort_by, date_range=date_range, analysis_mode=analysis_mode
+                )
             )
         except RuntimeError:
             return asyncio.run(
-                ResearchAgent.run_async(query, max_results, generate_pdf, generate_synthesis, db, user_id)
+                ResearchAgent.run_async(
+                    query, max_results, generate_pdf, generate_synthesis, db, user_id,
+                    sort_by=sort_by, date_range=date_range, analysis_mode=analysis_mode
+                )
             )

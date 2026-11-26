@@ -21,9 +21,12 @@ redis==5.2.1
 PyJWT==2.9.0
 argon2-cffi==25.1.0
 
+# Cloud Storage (Optional — S3 persistent PDF storage on ephemeral hosts)
+boto3==1.44.11
+
 # AI Research, Retrieval & PDF Export
 arxiv==2.4.0
 groq==0.37.1
 tenacity==8.5.0
 reportlab==4.4.9
-numpy==1.26.4
+pypdf==6.15.0

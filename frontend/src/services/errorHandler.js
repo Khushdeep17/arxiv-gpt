@@ -68,8 +68,11 @@ export function formatApiError(err, fallbackMessage = "An unexpected error occur
       : "Too many requests. Please slow down and try again shortly.";
   }
 
-  // 5xx Server Errors
+  // 5xx Server / Upstream Gateway Errors
   if (status >= 500) {
+    if (status >= 502 && status <= 504 && typeof data?.detail === "string" && data.detail.trim()) {
+      return data.detail;
+    }
     return "The backend server encountered an error processing your request. Please try again later.";
   }
 

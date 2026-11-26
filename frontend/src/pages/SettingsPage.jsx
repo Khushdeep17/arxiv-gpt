@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   User,
@@ -8,8 +8,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
-  Camera,
-  Upload,
   Eye,
   EyeOff,
   X,
@@ -29,11 +27,9 @@ export default function SettingsPage() {
 
   // Profile Form state
   const [fullName, setFullName] = useState("");
-  const [avatarUrl, setAvatarUrl] = useState("");
   const [profileSaving, setProfileSaving] = useState(false);
   const [profileSuccess, setProfileSuccess] = useState("");
   const [profileError, setProfileError] = useState("");
-  const fileInputRef = useRef(null);
 
   // Password Form state
   const [oldPassword, setOldPassword] = useState("");
@@ -53,14 +49,14 @@ export default function SettingsPage() {
   const [deleteError, setDeleteError] = useState("");
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) {
+    if (authLoading) return;
+    if (!isAuthenticated) {
       navigate("/login");
       return;
     }
 
     if (user) {
       setFullName(user.full_name || "");
-      setAvatarUrl(user.avatar_url || "");
     }
 
     fetchCurrentUser()
@@ -68,67 +64,10 @@ export default function SettingsPage() {
         const data = res.data;
         if (data) {
           setFullName(data.full_name || "");
-          setAvatarUrl(data.avatar_url || "");
         }
       })
       .catch(() => {});
   }, [isAuthenticated, authLoading, user, navigate]);
-
-  // Handle local image file upload & compression
-  const handleImageFileChange = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (!file.type.startsWith("image/")) {
-      setProfileError("Please select a valid image file (PNG, JPG, or WebP).");
-      return;
-    }
-
-    if (file.size > 2 * 1024 * 1024) {
-      setProfileError("Image size must be under 2MB.");
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = (readerEvent) => {
-      const img = new Image();
-      img.onload = () => {
-        // Resize to max 256x256 for fast storage & load
-        const canvas = document.createElement("canvas");
-        const MAX_SIZE = 256;
-        let width = img.width;
-        let height = img.height;
-
-        if (width > height) {
-          if (width > MAX_SIZE) {
-            height *= MAX_SIZE / width;
-            width = MAX_SIZE;
-          }
-        } else {
-          if (height > MAX_SIZE) {
-            width *= MAX_SIZE / height;
-            height = MAX_SIZE;
-          }
-        }
-
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, width, height);
-
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-        setAvatarUrl(dataUrl);
-        setProfileError("");
-      };
-      img.src = readerEvent.target.result;
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleRemovePhoto = () => {
-    setAvatarUrl("");
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  };
 
   const handleUpdateProfile = async (e) => {
     e.preventDefault();
@@ -139,7 +78,6 @@ export default function SettingsPage() {
     try {
       const res = await updateProfile({
         full_name: fullName,
-        avatar_url: avatarUrl || null,
       });
 
       if (updateUserData) {
@@ -216,22 +154,35 @@ export default function SettingsPage() {
     .substring(0, 2)
     .toUpperCase();
 
+  useEffect(() => {
+    if (!showDeleteModal) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setShowDeleteModal(false);
+        setDeleteConfirmText("");
+        setDeleteError("");
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [showDeleteModal]);
+
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center">
+      <div className="min-h-screen bg-dark-canvas flex items-center justify-center">
         <Loader2 className="w-8 h-8 animate-spin text-indigo-500" />
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+    <div className="min-h-screen bg-dark-canvas text-dark-primary flex flex-col font-sans">
       {/* Top Navigation */}
-      <header className="border-b border-slate-800/80 bg-slate-900/60 backdrop-blur-md sticky top-0 z-40">
+      <header className="border-b border-dark-border-subtle bg-dark-sidebar/90 backdrop-blur-md sticky top-0 z-40">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
           <Link
             to="/workspace"
-            className="flex items-center gap-2 text-sm text-slate-400 hover:text-indigo-400 transition-colors"
+            className="flex items-center gap-2 text-sm text-dark-secondary hover:text-indigo-400 transition-colors rounded-lg px-2 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <ArrowLeft className="w-4 h-4" />
             <span>Back to Workspace</span>
@@ -248,20 +199,25 @@ export default function SettingsPage() {
       {/* Main Container */}
       <main className="flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-8 space-y-8">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
+          <h1 className="text-2xl font-bold tracking-tight text-dark-primary flex items-center gap-2.5">
             <User className="w-6 h-6 text-indigo-400" />
             Account & Security Settings
           </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            Manage your personal profile picture, display name, and password credentials.
+          <p className="text-xs text-dark-secondary mt-1">
+            Manage your display name and account password credentials.
           </p>
         </div>
 
         {/* Section 1: Profile Information */}
-        <section className="bg-slate-900/60 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-6">
-          <div className="border-b border-slate-800/80 pb-4">
-            <h2 className="text-base font-semibold text-white">Profile Information</h2>
-            <p className="text-xs text-slate-400">Update your public profile photo and display name.</p>
+        <section className="bg-dark-card border border-dark-border rounded-2xl p-6 shadow-xl space-y-6">
+          <div className="border-b border-dark-border-subtle pb-4 flex items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-dark-primary">Profile Information</h2>
+              <p className="text-xs text-dark-secondary">Update your display name.</p>
+            </div>
+            <div className="w-11 h-11 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white text-sm font-bold shadow-md shrink-0">
+              {userInitials}
+            </div>
           </div>
 
           {profileSuccess && (
@@ -279,80 +235,28 @@ export default function SettingsPage() {
           )}
 
           <form onSubmit={handleUpdateProfile} className="space-y-6">
-            {/* Real PFP Upload Component */}
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-2">Profile Picture</label>
-              <div className="flex items-center gap-5">
-                {/* Photo Preview */}
-                <div className="relative w-20 h-20 rounded-2xl border-2 border-indigo-500/40 overflow-hidden bg-slate-800 shadow-md shrink-0 flex items-center justify-center">
-                  {avatarUrl ? (
-                    <img
-                      src={avatarUrl}
-                      alt="Profile preview"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white text-xl font-bold">
-                      {userInitials}
-                    </div>
-                  )}
-                </div>
-
-                {/* Upload & Remove Actions */}
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2.5">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      className="hidden"
-                      onChange={handleImageFileChange}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer shadow-xs"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>Upload Photo</span>
-                    </button>
-
-                    {avatarUrl && (
-                      <button
-                        type="button"
-                        onClick={handleRemovePhoto}
-                        className="px-3 py-2 text-rose-400 hover:text-rose-300 hover:bg-rose-950/30 rounded-xl text-xs font-medium transition-colors"
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    Supports JPG, PNG, or WebP up to 2MB.
-                  </p>
-                </div>
-              </div>
-            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">Email Address</label>
+                <label htmlFor="settings-email" className="block text-xs font-medium text-dark-secondary mb-1.5">Email Address</label>
                 <input
+                  id="settings-email"
                   type="email"
                   disabled
                   value={user?.email || ""}
-                  className="w-full bg-slate-800/40 border border-slate-700/60 rounded-xl px-3.5 py-2.5 text-xs text-slate-400 cursor-not-allowed"
+                  className="w-full bg-dark-inset/60 border border-dark-border rounded-xl px-3.5 py-2.5 text-xs text-dark-muted cursor-not-allowed"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">Full Name</label>
+                <label htmlFor="settings-fullname" className="block text-xs font-medium text-dark-secondary mb-1.5">Full Name</label>
                 <input
+                  id="settings-fullname"
                   type="text"
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="e.g. Khushdeep Singh"
-                  className="w-full bg-slate-800/60 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-hidden focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+                  className="w-full bg-dark-inset border border-dark-border rounded-xl px-3.5 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
             </div>
@@ -361,7 +265,7 @@ export default function SettingsPage() {
               <button
                 type="submit"
                 disabled={profileSaving}
-                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 shadow-lg shadow-indigo-600/20 cursor-pointer"
+                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 shadow-lg shadow-indigo-600/20 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
               >
                 {profileSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 Save Changes
@@ -371,9 +275,9 @@ export default function SettingsPage() {
         </section>
 
         {/* Section 2: Security & Password with Visibility Toggles */}
-        <section className="bg-slate-900/60 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-6">
-          <div className="border-b border-slate-800/80 pb-4">
-            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+        <section className="bg-dark-card border border-dark-border rounded-2xl p-6 shadow-xl space-y-6">
+          <div className="border-b border-dark-border-subtle pb-4">
+            <h2 className="text-base font-semibold text-dark-primary flex items-center gap-2">
               <Shield className="w-4 h-4 text-indigo-400" />
               Security & Password
             </h2>
@@ -398,20 +302,20 @@ export default function SettingsPage() {
 
           <form onSubmit={handleChangePassword} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Current Password</label>
+              <label htmlFor="settings-old-password" className="block text-xs font-medium text-dark-secondary mb-1.5">Current Password</label>
               <div className="relative">
                 <input
+                  id="settings-old-password"
                   type={showOldPassword ? "text" : "password"}
                   required
                   value={oldPassword}
                   onChange={(e) => setOldPassword(e.target.value)}
-                  className="w-full bg-slate-800/60 border border-slate-700 rounded-xl pl-3.5 pr-10 py-2.5 text-xs text-white focus:outline-hidden focus:border-indigo-500"
+                  className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
                 />
                 <button
                   type="button"
                   onClick={() => setShowOldPassword(!showOldPassword)}
-                  className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-200"
-                  tabIndex="-1"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                   aria-label={showOldPassword ? "Hide password" : "Show password"}
                 >
                   {showOldPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -421,21 +325,21 @@ export default function SettingsPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">New Password</label>
+                <label htmlFor="settings-new-password" className="block text-xs font-medium text-dark-secondary mb-1.5">New Password</label>
                 <div className="relative">
                   <input
+                    id="settings-new-password"
                     type={showNewPassword ? "text" : "password"}
                     required
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="Min. 8 characters"
-                    className="w-full bg-slate-800/60 border border-slate-700 rounded-xl pl-3.5 pr-10 py-2.5 text-xs text-white focus:outline-hidden focus:border-indigo-500"
+                    className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
                   />
                   <button
                     type="button"
                     onClick={() => setShowNewPassword(!showNewPassword)}
-                    className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-200"
-                    tabIndex="-1"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                     aria-label={showNewPassword ? "Hide password" : "Show password"}
                   >
                     {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -444,20 +348,20 @@ export default function SettingsPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">Confirm New Password</label>
+                <label htmlFor="settings-confirm-password" className="block text-xs font-medium text-dark-secondary mb-1.5">Confirm New Password</label>
                 <div className="relative">
                   <input
+                    id="settings-confirm-password"
                     type={showConfirmPassword ? "text" : "password"}
                     required
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="w-full bg-slate-800/60 border border-slate-700 rounded-xl pl-3.5 pr-10 py-2.5 text-xs text-white focus:outline-hidden focus:border-indigo-500"
+                    className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
                   />
                   <button
                     type="button"
                     onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                    className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-200"
-                    tabIndex="-1"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                     aria-label={showConfirmPassword ? "Hide password" : "Show password"}
                   >
                     {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -470,7 +374,7 @@ export default function SettingsPage() {
               <button
                 type="submit"
                 disabled={passwordSaving}
-                className="px-5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 text-white text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer"
+                className="px-5 py-2 bg-dark-inset hover:bg-dark-subtle border border-dark-border disabled:opacity-50 text-dark-primary text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               >
                 {passwordSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 Change Password & Sign Out
@@ -495,7 +399,7 @@ export default function SettingsPage() {
             <button
               type="button"
               onClick={() => setShowDeleteModal(true)}
-              className="px-4 py-2 bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-300 hover:text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
+              className="px-4 py-2 bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-300 hover:text-white text-xs font-semibold rounded-xl transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
             >
               Delete Account
             </button>
@@ -505,15 +409,20 @@ export default function SettingsPage() {
 
       {/* Delete Confirmation Modal */}
       {showDeleteModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-rose-500/30 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-modal-title"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-dark-card border border-rose-500/30 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
             <div className="w-12 h-12 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-400 mx-auto">
               <AlertCircle className="w-6 h-6" />
             </div>
 
             <div className="text-center">
-              <h3 className="text-base font-bold text-white">Delete Account Permanently?</h3>
-              <p className="text-xs text-slate-400 mt-1">
+              <h3 id="delete-modal-title" className="text-base font-bold text-dark-primary">Delete Account Permanently?</h3>
+              <p className="text-xs text-dark-secondary mt-1">
                 This action cannot be undone. All your query records and saved paper associations will be erased immediately.
               </p>
             </div>
@@ -525,15 +434,16 @@ export default function SettingsPage() {
             )}
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label htmlFor="settings-delete-confirm" className="block text-xs font-medium text-dark-secondary mb-1">
                 Type <span className="font-mono text-rose-400 font-bold">DELETE</span> to confirm:
               </label>
               <input
+                id="settings-delete-confirm"
                 type="text"
                 value={deleteConfirmText}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
                 placeholder="DELETE"
-                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-hidden focus:border-rose-500 font-mono"
+                className="w-full bg-dark-inset border border-dark-border rounded-xl px-3.5 py-2 text-xs text-dark-primary focus:outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500 font-mono"
               />
             </div>
 
@@ -545,7 +455,7 @@ export default function SettingsPage() {
                   setDeleteConfirmText("");
                   setDeleteError("");
                 }}
-                className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
+                className="flex-1 py-2 bg-dark-inset hover:bg-dark-subtle text-dark-secondary text-xs font-semibold rounded-xl transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
               >
                 Cancel
               </button>
@@ -553,7 +463,7 @@ export default function SettingsPage() {
                 type="button"
                 onClick={handleDeleteAccount}
                 disabled={deleting || deleteConfirmText !== "DELETE"}
-                className="flex-1 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                className="flex-1 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
               >
                 {deleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 Confirm Delete

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -259,24 +260,28 @@ async def check_rate_limit(
             _, _, count, _ = await pipe.execute()
 
             if count > limit:
-                # Find oldest item to calculate retry_after
+                # Never leave blocked attempts in the window (prevents extending lockouts on retries)
+                await client.zrem(key, member)
                 oldest = await client.zrange(key, 0, 0, withscores=True)
-                retry_after = int(window_seconds - (now - oldest[0][1])) if oldest else window_seconds
+                retry_after = math.ceil(window_seconds - (now - oldest[0][1])) if oldest else window_seconds
                 return False, 0, max(1, retry_after)
             return True, max(0, limit - count), 0
         except Exception as exc:
             logger.warning("Redis rate limit check failed: %s", exc)
 
     # In-memory sliding window fallback
-    timestamps = _in_memory_rate_limits.setdefault(key, [])
-    # Filter window
     cutoff = now - window_seconds
-    timestamps = [ts for ts in timestamps if ts > cutoff]
+    timestamps = [ts for ts in _in_memory_rate_limits.get(key, []) if ts > cutoff]
+    if len(timestamps) >= limit:
+        _in_memory_rate_limits[key] = timestamps
+        retry_after = math.ceil(window_seconds - (now - timestamps[0]))
+        return False, 0, max(1, retry_after)
+
     timestamps.append(now)
     _in_memory_rate_limits[key] = timestamps
+    if len(_in_memory_rate_limits) > 2000:
+        stale_keys = [k for k, vals in _in_memory_rate_limits.items() if not vals or vals[-1] <= cutoff]
+        for k in stale_keys:
+            _in_memory_rate_limits.pop(k, None)
 
-    count = len(timestamps)
-    if count > limit:
-        retry_after = int(window_seconds - (now - timestamps[0]))
-        return False, 0, max(1, retry_after)
-    return True, max(0, limit - count), 0
+    return True, max(0, limit - len(timestamps)), 0

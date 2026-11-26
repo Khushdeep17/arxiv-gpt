@@ -12,6 +12,25 @@ from app.core.config import settings
 from app.core.redis import check_rate_limit
 
 
+def get_client_ip(request: Request) -> str:
+    """Extracts client IP cleanly across reverse proxies (e.g. Render) and direct clients."""
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        first_hop = forwarded.split(",")[0].strip()
+        if first_hop:
+            return first_hop
+    return request.client.host if request.client else "unknown"
+
+
+def is_rate_limit_exempt(request: Request) -> bool:
+    """Skips internal Starlette/FastAPI TestClient unless explicitly enforced in tests."""
+    return bool(
+        request.client
+        and request.client.host == "testclient"
+        and not request.headers.get("X-Test-Enforce-Rate-Limit")
+    )
+
+
 def rate_limit(guest_limit: int = 3, user_limit: int = 8, window_seconds: int = 60) -> Callable:
     """
     Returns a FastAPI dependency that enforces endpoint-specific sliding-window limits.
@@ -25,12 +44,10 @@ def rate_limit(guest_limit: int = 3, user_limit: int = 8, window_seconds: int = 
         if not settings.ENABLE_RATE_LIMITER:
             return
 
-        forwarded = request.headers.get("X-Forwarded-For")
-        client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
-
-        # Skip rate limiting for internal testclient unless explicitly instructed via test header
-        if (request.client and request.client.host == "testclient") and not request.headers.get("X-Test-Enforce-Rate-Limit"):
+        if is_rate_limit_exempt(request):
             return
+
+        client_ip = get_client_ip(request)
 
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.startswith("Bearer "):

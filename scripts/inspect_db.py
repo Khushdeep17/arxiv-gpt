@@ -11,11 +11,12 @@ import argparse
 # Add backend directory to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 
+from pathlib import Path
 from sqlalchemy import create_engine, select, func
 from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
 
-from app.models.db_models import User, SearchQuery, Paper, QueryPaperAssociation
+from app.models.db_models import User, Search, Paper
 from app.core.config import normalize_database_url
 
 
@@ -53,14 +54,15 @@ def inspect(db_url: str):
             print(f"  • {u.email} | Name: {u.full_name or 'N/A'} | Active: {u.is_active} | Joined: {u.created_at}")
 
         # 2. Queries
-        query_count = session.scalar(select(func.count(SearchQuery.id))) or 0
-        queries = session.scalars(select(SearchQuery).order_by(SearchQuery.timestamp.desc()).limit(10)).all()
+        query_count = session.scalar(select(func.count(Search.id))) or 0
+        queries = session.scalars(select(Search).order_by(Search.created_at.desc()).limit(10)).all()
         print(f"\n🔍 Search Queries (Total: {query_count})")
         print("-" * 60)
         if not queries:
             print("  (No search queries recorded yet)")
         for q in queries:
-            print(f"  • [{q.timestamp.strftime('%Y-%m-%d %H:%M') if q.timestamp else 'N/A'}] '{q.query}' (User ID: {str(q.user_id)[:8]}...)")
+            ts = q.created_at.strftime("%Y-%m-%d %H:%M") if q.created_at else "N/A"
+            print(f"  • [{ts}] '{q.query}' (User ID: {str(q.user_id)[:8]}...)")
 
         # 3. Papers
         paper_count = session.scalar(select(func.count(Paper.id))) or 0
@@ -84,17 +86,27 @@ def inspect(db_url: str):
 
 
 if __name__ == "__main__":
-    load_dotenv()
+    root_dir = Path(__file__).resolve().parent.parent
+    root_env = root_dir / ".env"
+    if root_env.is_file():
+        load_dotenv(dotenv_path=root_env)
+    else:
+        load_dotenv()
+
     parser = argparse.ArgumentParser(description="Inspect arXiv-GPT PostgreSQL / SQLite Database")
     parser.add_argument("--url", help="Database connection URL (defaults to DATABASE_URL in .env)")
     args = parser.parse_args()
 
     target_url = args.url or os.getenv("DATABASE_URL")
     if not target_url:
-        # Check if local sqlite exists
-        local_sqlite = os.path.join(os.path.dirname(__file__), "..", "data", "arxiv_gpt.db")
-        if os.path.exists(local_sqlite):
-            target_url = f"sqlite:///{os.path.abspath(local_sqlite)}"
+        # Check backend/data and root data SQLite defaults
+        candidates = [
+            root_dir / "backend" / "data" / "arxiv_gpt.db",
+            root_dir / "data" / "arxiv_gpt.db",
+        ]
+        existing_db = next((p for p in candidates if p.is_file()), None)
+        if existing_db is not None:
+            target_url = f"sqlite:///{existing_db.resolve()}"
         else:
             print("⚠️ No DATABASE_URL found in .env and no local SQLite database found.")
             print("Please pass --url <your-neon-database-url> or configure DATABASE_URL in .env")

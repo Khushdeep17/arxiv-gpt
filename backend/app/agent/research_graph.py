@@ -1,6 +1,6 @@
 """
-Phase 4: Agentic State Machine & Research Graph
-================================================
+Agentic State Machine & Research Graph
+======================================
 Implements an asynchronous cyclic graph pattern with dynamic self-correction:
   - Typed state container (AgentState)
   - Evaluator-Optimizer loop:
@@ -16,6 +16,8 @@ Implements an asynchronous cyclic graph pattern with dynamic self-correction:
 
 import asyncio
 import logging
+import os
+import re
 import time
 import uuid
 from typing import TypedDict, Optional, List, Dict, Any
@@ -23,16 +25,20 @@ from sqlalchemy.orm import Session
 
 from app.services.arxiv_service import ArxivService
 from app.services.query_planner import QueryPlanner, QueryPlan, plan_to_arxiv_query
-from app.services.summarizer_service import SummarizerService
+from app.services.summarizer_service import SummarizerService, is_valid_structured_summary
 from app.services.synthesis_service import SynthesisService
 from app.services.pdf_service import PDFService
+from app.services.pdf_extractor_service import fetch_and_extract_pdf_text
+from app.services import storage_service
 from app.services.persistence_service import PersistenceService
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Concurrency semaphore for Groq calls (bounds simultaneous out-flight LLM calls)
-_GROQ_SEMAPHORE = asyncio.Semaphore(settings.MAX_CONCURRENT_LLM_CALLS)
+# Concurrency semaphores for Groq LLM calls and on-demand full-PDF downloads
+# Cap concurrent LLM bursts at 3 so batch searches stay within Groq free-tier TPM windows.
+_GROQ_SEMAPHORE = asyncio.Semaphore(min(settings.MAX_CONCURRENT_LLM_CALLS, 3))
+_PDF_SEMAPHORE = asyncio.Semaphore(4)
 
 
 class TraceStep(TypedDict):
@@ -49,7 +55,7 @@ class AgentState(TypedDict):
     generate_pdf: bool
     generate_synthesis: bool
     user_id: Optional[uuid.UUID]
-    search_id: Optional[uuid.UUID]  # Phase 5: DB Search Session ID
+    search_id: Optional[uuid.UUID]  # DB Search Session ID
     iteration: int
     max_iterations: int
     current_search_query: str
@@ -61,10 +67,29 @@ class AgentState(TypedDict):
     synthesis: Optional[Dict[str, Any]]
     pdf_filename: Optional[str]
     execution_trace: List[TraceStep]
+    sort_by: str
+    date_range: str
+    analysis_mode: str
+    diversify: bool
+    exclude_urls: List[str]
 
 
-async def _summarize_with_cache(paper: dict, db: Optional[Session]) -> dict:
-    """Summarizes a single paper with database cache check and semaphore guard."""
+async def _summarize_with_cache(
+    paper: dict,
+    db: Optional[Session],
+    analysis_mode: str = "abstract",
+) -> dict:
+    """
+    Summarizes a single paper with database cache check, optional full-PDF
+    text extraction (`analysis_mode="full"`), and semaphore guards.
+    """
+    is_full_mode = analysis_mode == "full"
+    target_version = (
+        f"{settings.SUMMARY_PROMPT_VERSION}-full"
+        if is_full_mode
+        else settings.SUMMARY_PROMPT_VERSION
+    )
+
     if db is not None:
         try:
             db_paper = PersistenceService.find_paper(
@@ -77,9 +102,17 @@ async def _summarize_with_cache(paper: dict, db: Optional[Session]) -> dict:
                     db=db,
                     paper_id=db_paper.id,
                     model_name=settings.SUMMARY_MODEL_NAME,
-                    prompt_version=settings.SUMMARY_PROMPT_VERSION,
+                    prompt_version=target_version,
                 )
-                if cached is not None:
+                if cached is not None and is_valid_structured_summary(
+                    {
+                        "tldr": cached.tldr,
+                        "key_contributions": cached.key_contributions,
+                        "methods": cached.methods,
+                        "results": cached.results,
+                    }
+                ):
+                    paper["_resolved_source"] = "full_pdf" if is_full_mode else "abstract"
                     return {
                         "tldr": cached.tldr,
                         "key_contributions": cached.key_contributions,
@@ -91,8 +124,53 @@ async def _summarize_with_cache(paper: dict, db: Optional[Session]) -> dict:
         except Exception as exc:
             logger.warning("Cache lookup failed: %s", exc)
 
+    llm_input = paper
+    resolved_source = "abstract"
+
+    if is_full_mode:
+        async with _PDF_SEMAPHORE:
+            extracted_text = await fetch_and_extract_pdf_text(paper.get("url", ""))
+        if extracted_text:
+            llm_input = {**paper, "full_text": extracted_text}
+            resolved_source = "full_pdf"
+        elif db is not None:
+            # PDF fetch/parse failed: check if upgraded abstract summary is already cached
+            try:
+                db_paper = PersistenceService.find_paper(
+                    db,
+                    url=paper.get("url", ""),
+                    arxiv_id=paper.get("arxiv_id"),
+                )
+                if db_paper is not None:
+                    cached_abs = PersistenceService.get_cached_summary(
+                        db=db,
+                        paper_id=db_paper.id,
+                        model_name=settings.SUMMARY_MODEL_NAME,
+                        prompt_version=settings.SUMMARY_PROMPT_VERSION,
+                    )
+                    if cached_abs is not None and is_valid_structured_summary(
+                        {
+                            "tldr": cached_abs.tldr,
+                            "key_contributions": cached_abs.key_contributions,
+                            "methods": cached_abs.methods,
+                            "results": cached_abs.results,
+                        }
+                    ):
+                        paper["_resolved_source"] = "abstract"
+                        return {
+                            "tldr": cached_abs.tldr,
+                            "key_contributions": cached_abs.key_contributions,
+                            "methods": cached_abs.methods,
+                            "results": cached_abs.results,
+                            "why_it_matters": cached_abs.why_it_matters,
+                            "citation": cached_abs.citation,
+                        }
+            except Exception as exc:
+                logger.warning("Fallback abstract cache lookup failed: %s", exc)
+
+    paper["_resolved_source"] = resolved_source
     async with _GROQ_SEMAPHORE:
-        return await SummarizerService.summarize_async(paper)
+        return await SummarizerService.summarize_async(llm_input)
 
 
 class ResearchGraph:
@@ -134,10 +212,29 @@ class ResearchGraph:
     async def fetch_papers_node(cls, state: AgentState) -> AgentState:
         t0 = time.perf_counter()
         try:
-            papers, oq = await ArxivService.fetch_papers_async(
-                state["current_search_query"],
-                state["max_results"],
-            )
+            try:
+                papers, oq = await ArxivService.fetch_papers_async(
+                    state["current_search_query"],
+                    state["max_results"],
+                    sort_by=state.get("sort_by", "relevance"),
+                    date_range=state.get("date_range", "all"),
+                    diversify=state.get("diversify", True),
+                    exclude_urls=state.get("exclude_urls"),
+                )
+            except TypeError:
+                # Backward compatibility for test mocks with narrower signatures
+                try:
+                    papers, oq = await ArxivService.fetch_papers_async(
+                        state["current_search_query"],
+                        state["max_results"],
+                        sort_by=state.get("sort_by", "relevance"),
+                        date_range=state.get("date_range", "all"),
+                    )
+                except TypeError:
+                    papers, oq = await ArxivService.fetch_papers_async(
+                        state["current_search_query"],
+                        state["max_results"],
+                    )
             state["papers"] = papers
             if oq:
                 state["current_search_query"] = oq
@@ -182,9 +279,18 @@ class ResearchGraph:
     async def refine_query_node(cls, state: AgentState) -> AgentState:
         t0 = time.perf_counter()
         state["iteration"] += 1
+        # Strip any appended submittedDate clause before LLM relaxation; fetch_papers_node reapplies it
+        base_failed_query = re.sub(
+            r"\s+AND\s+submittedDate:\[[^\]]+\]",
+            "",
+            state["current_search_query"],
+        ).strip()
+        if base_failed_query.startswith("(") and base_failed_query.endswith(")"):
+            base_failed_query = base_failed_query[1:-1].strip()
+
         new_query = await QueryPlanner.refine_query_async(
             raw_query=state["raw_query"],
-            failed_query=state["current_search_query"],
+            failed_query=base_failed_query or state["current_search_query"],
             critique_reason=state["critique_reason"] or "Zero or insufficient papers",
         )
         state["current_search_query"] = new_query
@@ -201,6 +307,7 @@ class ResearchGraph:
     async def summarize_papers_node(cls, state: AgentState, db: Optional[Session]) -> AgentState:
         t0 = time.perf_counter()
         papers = state["papers"]
+        analysis_mode = state.get("analysis_mode", "abstract")
         if not papers:
             state["enriched_papers"] = []
             cls._record_trace(
@@ -212,17 +319,24 @@ class ResearchGraph:
             )
             return state
 
+        work_papers = [dict(p) for p in papers]
         raw_summaries = await asyncio.gather(
-            *[_summarize_with_cache(p, db) for p in papers],
+            *[
+                _summarize_with_cache(p, db, analysis_mode=analysis_mode)
+                if analysis_mode != "abstract"
+                else _summarize_with_cache(p, db)
+                for p in work_papers
+            ],
             return_exceptions=True,
         )
 
         summaries = []
-        for p, s in zip(papers, raw_summaries):
+        for p, s in zip(work_papers, raw_summaries):
             if isinstance(s, Exception):
                 logger.error("Paper summarization failed for '%s': %s", p.get("title", "")[:40], s)
                 first_author = p["authors"][0] if p.get("authors") else "Unknown"
                 year = p.get("published", "????")[:4]
+                p["_resolved_source"] = "abstract"
                 summaries.append({
                     "tldr": p.get("summary", "")[:300],
                     "key_contributions": [],
@@ -241,15 +355,17 @@ class ResearchGraph:
                 "published": p["published"],
                 "category": p["category"],
                 "url": p["url"],
+                "abstract": p.get("summary", ""),
+                "analysis_source": p.get("_resolved_source", "abstract"),
                 "summary": s,
             }
-            for p, s in zip(papers, summaries)
+            for p, s in zip(work_papers, summaries)
         ]
         cls._record_trace(
             state,
             node="parallel_summarize",
             status="completed",
-            details=f"Concurrently summarized {len(papers)} papers via asyncio.gather pool",
+            details=f"Concurrently summarized {len(papers)} papers (mode={analysis_mode})",
             start_time=t0,
         )
         return state
@@ -278,7 +394,7 @@ class ResearchGraph:
     @classmethod
     def persist_and_export_node(cls, state: AgentState, db: Optional[Session]) -> AgentState:
         t0 = time.perf_counter()
-        # 1. PDF Generation
+        # 1. PDF Generation + S3 Upload (additive — never blocks on failure)
         if state["generate_pdf"] and state["enriched_papers"]:
             pdf = PDFService.generate(
                 papers=state["enriched_papers"],
@@ -286,6 +402,13 @@ class ResearchGraph:
                 synthesis=state["synthesis"],
             )
             state["pdf_filename"] = pdf
+            # Upload to S3 for persistent storage on ephemeral hosts
+            if pdf:
+                try:
+                    local_pdf_path = os.path.join("data", pdf)
+                    storage_service.upload_and_get_presigned_url(local_pdf_path)
+                except Exception as exc:
+                    logger.warning("S3 upload skipped (non-fatal): %s", exc)
         else:
             state["pdf_filename"] = None
 
@@ -329,6 +452,11 @@ class ResearchGraph:
         user_id: Optional[uuid.UUID] = None,
         max_iterations: int = 2,
         on_stage: Optional[Any] = None,
+        sort_by: str = "relevance",
+        date_range: str = "all",
+        analysis_mode: str = "abstract",
+        diversify: bool = True,
+        exclude_urls: Optional[List[str]] = None,
     ) -> AgentState:
         """
         Executes the state machine graph to completion.
@@ -351,6 +479,11 @@ class ResearchGraph:
             "synthesis": None,
             "pdf_filename": None,
             "execution_trace": [],
+            "sort_by": sort_by,
+            "date_range": date_range,
+            "analysis_mode": analysis_mode,
+            "diversify": diversify,
+            "exclude_urls": list(exclude_urls or []),
         }
 
         # Step 1: Initial Query Planning
@@ -379,7 +512,12 @@ class ResearchGraph:
         # Step 3: Parallel Summarization
         if on_stage:
             paper_count = len(state.get("papers", []))
-            await on_stage("SUMMARIZING", 65, f"Concurrently summarizing {paper_count} papers with Groq...")
+            msg = (
+                f"Reading full arXiv PDFs & summarizing {paper_count} papers..."
+                if state.get("analysis_mode") == "full"
+                else f"Concurrently summarizing {paper_count} papers with Groq..."
+            )
+            await on_stage("SUMMARIZING", 65, msg)
         state = await cls.summarize_papers_node(state, db)
 
         # Step 4: Cross-Document Synthesis (Executed only when explicitly requested by user)

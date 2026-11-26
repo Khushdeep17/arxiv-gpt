@@ -14,6 +14,7 @@ from app.api.auth import router as auth_router
 from app.api.routes import router
 from app.core.config import settings
 from app.core.logging import setup_logging
+from app.core.rate_limit import get_client_ip, is_rate_limit_exempt
 from app.core.redis import check_rate_limit, close_redis
 from app.db.session import engine
 
@@ -49,35 +50,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Explicit CORS allowlist based on settings.CORS_ORIGINS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
-    expose_headers=[
-        "Retry-After",
-        "X-RateLimit-Limit",
-        "X-RateLimit-Remaining",
-        "X-Process-Time",
-        "X-Request-ID",
-    ],
-)
 
-
-@app.middleware("http")
-async def add_request_observability(request: Request, call_next):
-    """Attach a unique request ID and execution latency header to every response."""
-    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
-    start = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Process-Time"] = f"{elapsed_ms:.2f}ms"
-    return response
-
-
+# Registered first -> innermost middleware; CORS and observability wrap 429 responses too
 @app.middleware("http")
 async def rate_limiting_middleware(request: Request, call_next):
     """
@@ -88,8 +62,7 @@ async def rate_limiting_middleware(request: Request, call_next):
     if not settings.ENABLE_RATE_LIMITER:
         return await call_next(request)
 
-    client_ip = request.client.host if request.client else "unknown"
-    if client_ip == "testclient" or request.method == "OPTIONS" or path in ("/health", "/favicon.ico") or path.startswith("/static"):
+    if is_rate_limit_exempt(request) or request.method == "OPTIONS" or path in ("/health", "/favicon.ico") or path.startswith("/static"):
         return await call_next(request)
 
     auth_header = request.headers.get("Authorization")
@@ -99,7 +72,7 @@ async def rate_limiting_middleware(request: Request, call_next):
         identifier = f"user:{token_hash}"
         limit = settings.RATE_LIMIT_AUTH_PER_MINUTE
     else:
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = get_client_ip(request)
         identifier = f"ip:{client_ip}"
         limit = settings.RATE_LIMIT_ANON_PER_MINUTE
 
@@ -116,9 +89,40 @@ async def rate_limiting_middleware(request: Request, call_next):
         )
 
     response = await call_next(request)
-    response.headers["X-RateLimit-Limit"] = str(limit)
-    response.headers["X-RateLimit-Remaining"] = str(remaining)
+    # Preserve endpoint-specific rate limit headers (e.g. guest 3/min, user 8/min on AI routes)
+    if "x-ratelimit-limit" not in {k.lower() for k in response.headers.keys()} and response.status_code != 429:
+        response.headers["X-RateLimit-Limit"] = str(limit)
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
     return response
+
+
+@app.middleware("http")
+async def add_request_observability(request: Request, call_next):
+    """Attach a unique request ID and execution latency header to every response."""
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Process-Time"] = f"{elapsed_ms:.2f}ms"
+    return response
+
+
+# Registered last -> outermost middleware so 429/500 responses receive CORS headers
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    expose_headers=[
+        "Retry-After",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-Process-Time",
+        "X-Request-ID",
+    ],
+)
 
 
 @app.exception_handler(Exception)

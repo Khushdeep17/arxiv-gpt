@@ -8,14 +8,19 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    CheckConstraint,
     Index,
     UniqueConstraint,
     JSON,
     Uuid,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
+
+# Use native binary JSONB on PostgreSQL while preserving JSON compatibility on SQLite tests
+JSONType = JSON().with_variant(JSONB(), "postgresql")
 
 
 def utc_now() -> datetime:
@@ -29,15 +34,18 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    avatar_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
     )
 
-    searches: Mapped[List["Search"]] = relationship(back_populates="user")
-    saved_papers: Mapped[List["SavedPaper"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+    searches: Mapped[List["Search"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+    saved_papers: Mapped[List["SavedPaper"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
         Index("uq_users_lower_email", func.lower(email), unique=True),
@@ -50,7 +58,7 @@ class Paper(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     arxiv_id: Mapped[Optional[str]] = mapped_column(String(64), unique=True, index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(512), index=True, nullable=False)
-    authors: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    authors: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     published: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     category: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
     url: Mapped[str] = mapped_column(String(1024), unique=True, index=True, nullable=False)
@@ -81,11 +89,11 @@ class Summary(Base):
     model_name: Mapped[str] = mapped_column(String(128), nullable=False)
     prompt_version: Mapped[str] = mapped_column(String(64), nullable=False)
     tldr: Mapped[str] = mapped_column(Text, nullable=False)
-    key_contributions: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
-    methods: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
-    results: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    key_contributions: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    methods: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    results: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     why_it_matters: Mapped[str] = mapped_column(Text, nullable=False)
-    citation: Mapped[str] = mapped_column(String(512), nullable=False)
+    citation: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     paper: Mapped["Paper"] = relationship(back_populates="summaries")
@@ -101,7 +109,7 @@ class Search(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
     )
     query: Mapped[str] = mapped_column(String(512), index=True, nullable=False)
     title: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
@@ -109,12 +117,17 @@ class Search(Base):
     optimized_query: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     max_results: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     pdf_filename: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    synthesis: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    synthesis: Mapped[Optional[dict]] = mapped_column(JSONType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False, index=True)
 
     user: Mapped[Optional["User"]] = relationship(back_populates="searches")
     search_papers: Mapped[List["SearchPaper"]] = relationship(
         back_populates="search", cascade="all, delete-orphan", order_by="SearchPaper.rank"
+    )
+
+    __table_args__ = (
+        CheckConstraint("max_results >= 1 AND max_results <= 50", name="ck_searches_max_results_range"),
+        Index("idx_searches_user_pinned_created", "user_id", "is_pinned", "created_at"),
     )
 
 
@@ -143,8 +156,8 @@ class SavedPaper(Base):
     __tablename__ = "saved_papers"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     paper_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("papers.id", ondelete="CASCADE"), nullable=False, index=True
@@ -152,9 +165,10 @@ class SavedPaper(Base):
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
-    user: Mapped[Optional["User"]] = relationship(back_populates="saved_papers")
+    user: Mapped["User"] = relationship(back_populates="saved_papers")
     paper: Mapped["Paper"] = relationship(back_populates="saved_instances")
 
     __table_args__ = (
         UniqueConstraint("user_id", "paper_id", name="uq_user_saved_paper"),
+        Index("idx_saved_papers_user_saved_at", "user_id", "saved_at"),
     )

@@ -16,9 +16,9 @@ export default function RegisterPage() {
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
 
-  // If already authenticated and not loading, redirect to research dashboard
+  // If already authenticated and not loading, redirect to research workspace
   if (!authLoading && isAuthenticated) {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/workspace" replace />;
   }
 
   const validate = () => {
@@ -73,7 +73,7 @@ export default function RegisterPage() {
       <div className="sm:mx-auto sm:w-full sm:max-w-md text-center">
         <Link
           to="/"
-          className="inline-flex items-center gap-2.5 text-dark-primary group focus:outline-none"
+          className="inline-flex items-center gap-2.5 text-dark-primary group focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-xl p-1"
         >
           <div className="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-md shadow-indigo-950 group-hover:bg-indigo-500 transition-colors">
             <BookOpen className="w-5 h-5" />
@@ -82,9 +82,9 @@ export default function RegisterPage() {
             arXiv<span className="text-indigo-400">-GPT</span>
           </span>
         </Link>
-        <h2 className="mt-6 text-2xl sm:text-3xl font-extrabold text-dark-primary tracking-tight">
+        <h1 className="mt-6 text-2xl sm:text-3xl font-extrabold text-dark-primary tracking-tight">
           Create an account
-        </h2>
+        </h1>
         <p className="mt-2 text-sm text-dark-secondary">
           Join arXiv-GPT to save research sessions and access server-persisted history.
         </p>
@@ -174,7 +174,7 @@ export default function RegisterPage() {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-dark-muted hover:text-dark-secondary focus:outline-none"
+                  className="absolute inset-y-0 right-0 px-3.5 flex items-center text-dark-muted hover:text-dark-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-r-xl"
                   aria-label={showPassword ? "Hide password" : "Show password"}
                 >
                   {showPassword ? (
@@ -214,7 +214,7 @@ export default function RegisterPage() {
                 <button
                   type="button"
                   onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                  className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-dark-muted hover:text-dark-secondary focus:outline-none"
+                  className="absolute inset-y-0 right-0 px-3.5 flex items-center text-dark-muted hover:text-dark-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-r-xl"
                   aria-label={showConfirmPassword ? "Hide password" : "Show password"}
                 >
                   {showConfirmPassword ? (

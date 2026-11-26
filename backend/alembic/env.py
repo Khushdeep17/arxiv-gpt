@@ -16,8 +16,8 @@ from app.models.db_models import Base
 # access to the values within the .ini file in use.
 config = context.config
 
-# Dynamically set sqlalchemy.url from our centralized settings
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# Dynamically set sqlalchemy.url from our centralized settings (escape '%' for ConfigParser)
+config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -42,10 +42,12 @@ def run_migrations_offline() -> None:
 
     """
     url = config.get_main_option("sqlalchemy.url")
+    is_sqlite = (url or "").startswith("sqlite")
     context.configure(
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
+        render_as_batch=is_sqlite,
         dialect_opts={"paramstyle": "named"},
     )
 
@@ -60,6 +62,7 @@ def run_migrations_online() -> None:
     and associate a connection with the context.
 
     """
+    is_sqlite = settings.DATABASE_URL.startswith("sqlite")
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
@@ -68,7 +71,9 @@ def run_migrations_online() -> None:
 
     with connectable.connect() as connection:
         context.configure(
-            connection=connection, target_metadata=target_metadata
+            connection=connection,
+            target_metadata=target_metadata,
+            render_as_batch=is_sqlite,
         )
 
         with context.begin_transaction():

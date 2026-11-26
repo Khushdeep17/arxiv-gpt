@@ -7,14 +7,25 @@ import uuid
 from typing import Any, AsyncGenerator, Callable, Dict, Optional, Set
 
 from app.agent.research_graph import ResearchGraph
-from app.core.redis import cache_get, cache_set, distributed_lock
+from app.core.redis import cache_get, cache_set
 from app.db.session import SessionLocal
 
 logger = logging.getLogger(__name__)
 
 
-def compute_query_hash(query: str, max_results: int, generate_synthesis: bool = False) -> str:
-    normalized = f"{query.strip().lower()}::{max_results}::{generate_synthesis}"
+def compute_query_hash(
+    query: str,
+    max_results: int,
+    generate_synthesis: bool = False,
+    sort_by: str = "relevance",
+    date_range: str = "all",
+    generate_pdf: bool = False,
+    analysis_mode: str = "abstract",
+) -> str:
+    normalized = (
+        f"{query.strip().lower()}::{max_results}::{sort_by.strip().lower()}::"
+        f"{date_range.strip().lower()}::{generate_synthesis}::{generate_pdf}::{analysis_mode.strip().lower()}"
+    )
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
@@ -24,10 +35,26 @@ class JobService:
     Decouples long-running LLM research workflows from the HTTP request-response cycle.
     """
 
-    # In-memory store for jobs (augmented with Redis persistence)
+    # Bounded in-memory store for active/recent jobs (augmented with 24h Redis persistence)
+    _MAX_IN_MEMORY_JOBS = 200
     _jobs: Dict[str, Dict[str, Any]] = {}
     # Subscribers per job: job_id -> set of asyncio.Queue
     _subscribers: Dict[str, Set[asyncio.Queue]] = {}
+
+    @classmethod
+    def _prune_in_memory_jobs(cls) -> None:
+        """Evict oldest completed/failed jobs when _jobs exceeds _MAX_IN_MEMORY_JOBS."""
+        if len(cls._jobs) <= cls._MAX_IN_MEMORY_JOBS:
+            return
+        finished = [
+            (jid, job.get("updated_at", 0.0))
+            for jid, job in cls._jobs.items()
+            if job.get("status") in ("COMPLETED", "FAILED")
+        ]
+        finished.sort(key=lambda item: item[1])
+        excess = len(cls._jobs) - cls._MAX_IN_MEMORY_JOBS
+        for jid, _ in finished[:excess]:
+            cls._jobs.pop(jid, None)
 
     @classmethod
     def _get_subscribers(cls, job_id: str) -> Set[asyncio.Queue]:
@@ -93,9 +120,6 @@ class JobService:
         if error is not None:
             job["error"] = error
 
-        # Cache in Redis with 24 hour TTL
-        await cache_set(f"job:state:{job_id}", job, ttl_seconds=86400)
-
         # Broadcast event
         event_type = "complete" if status == "COMPLETED" else ("error" if status == "FAILED" else "progress")
         event_payload = {
@@ -109,10 +133,13 @@ class JobService:
             "timestamp": now,
         }
 
-        # Store in event replay history so late-connecting SSE clients never miss events
+        # Store in event replay history before persisting to Redis so late SSE clients never miss events
         if "events" not in job:
             job["events"] = []
         job["events"].append({"event": event_type, "data": event_payload})
+
+        # Cache in Redis with 24 hour TTL
+        await cache_set(f"job:state:{job_id}", job, ttl_seconds=86400)
 
         await cls._emit_event(job_id, event_type, event_payload)
 
@@ -123,6 +150,9 @@ class JobService:
         max_results: int = 3,
         generate_pdf: bool = False,
         generate_synthesis: bool = False,
+        sort_by: str = "relevance",
+        date_range: str = "all",
+        analysis_mode: str = "abstract",
         user_id: Optional[uuid.UUID] = None,
     ) -> Dict[str, Any]:
         """
@@ -136,6 +166,9 @@ class JobService:
             "job_id": job_id,
             "query": query,
             "max_results": max_results,
+            "sort_by": sort_by,
+            "date_range": date_range,
+            "analysis_mode": analysis_mode,
             "generate_pdf": generate_pdf,
             "generate_synthesis": generate_synthesis,
             "user_id": str(user_id) if user_id else None,
@@ -149,6 +182,7 @@ class JobService:
             "updated_at": now,
         }
         cls._jobs[job_id] = job_state
+        cls._prune_in_memory_jobs()
 
         # Spawn background execution worker
         asyncio.create_task(
@@ -158,6 +192,9 @@ class JobService:
                 max_results=max_results,
                 generate_pdf=generate_pdf,
                 generate_synthesis=generate_synthesis,
+                sort_by=sort_by,
+                date_range=date_range,
+                analysis_mode=analysis_mode,
                 user_id=user_id,
             )
         )
@@ -178,43 +215,27 @@ class JobService:
         max_results: int,
         generate_pdf: bool,
         generate_synthesis: bool,
-        user_id: Optional[uuid.UUID],
+        sort_by: str = "relevance",
+        date_range: str = "all",
+        analysis_mode: str = "abstract",
+        user_id: Optional[uuid.UUID] = None,
     ) -> None:
-        """Background worker executing the ResearchGraph with Redis cache & locks."""
-        query_hash = compute_query_hash(query, max_results, generate_synthesis)
-
-        async def _apply_cache_hit(cached_payload: Dict[str, Any]) -> None:
-            search_id_val = cached_payload.get("search_id")
-            # If user is authenticated, persist a search session in DB so it appears in history
-            if user_id:
-                with SessionLocal() as db:
-                    try:
-                        from app.services.persistence_service import PersistenceService
-                        rec = PersistenceService.record_search(
-                            db=db,
-                            query=query,
-                            max_results=max_results,
-                            enriched_papers=cached_payload.get("papers", []),
-                            pdf_filename=cached_payload.get("pdf_filename"),
-                            optimized_query=cached_payload.get("optimized_query"),
-                            synthesis=cached_payload.get("synthesis"),
-                            user_id=user_id,
-                        )
-                        if rec:
-                            search_id_val = str(rec.id)
-                    except Exception as exc:
-                        logger.warning("Failed to record cached search in DB: %s", exc)
-
-            res = dict(cached_payload)
-            res["search_id"] = search_id_val
-            await cls.update_job(
-                job_id=job_id,
-                status="COMPLETED",
-                stage="COMPLETE",
-                progress=100,
-                message="Research insights loaded from distributed cache (0ms LLM latency).",
-                result=res,
-            )
+        """
+        Background worker executing the ResearchGraph.
+        Uses Redis for lightweight seen-paper rotation (fresh results on repeat queries)
+        rather than freezing entire query responses, preventing stale results and cache poisoning.
+        """
+        topic_hash = compute_query_hash(
+            query,
+            max_results,
+            generate_synthesis=False,
+            sort_by=sort_by,
+            date_range=date_range,
+            generate_pdf=False,
+            analysis_mode=analysis_mode,
+        )
+        user_scope = str(user_id) if user_id else "guest"
+        seen_key = f"seen:papers:{user_scope}:{topic_hash}"
 
         try:
             await cls.update_job(
@@ -225,70 +246,63 @@ class JobService:
                 message="Optimizing search query & selecting arXiv taxonomy categories...",
             )
 
-            # 1. Distributed Cache Check (Fast path) - Only accept if non-empty papers exist
-            cache_key = f"cache:research:{query_hash}"
-            cached_result = await cache_get(cache_key)
-            if cached_result and cached_result.get("papers") and len(cached_result["papers"]) > 0:
-                logger.info("Distributed cache hit for query '%s'", query[:40])
-                await _apply_cache_hit(cached_result)
-                return
+            seen_raw = await cache_get(seen_key)
+            exclude_urls = seen_raw if isinstance(seen_raw, list) else []
 
-            # 2. Acquire Distributed Lock (Prevents Cache Stampede on concurrent queries)
-            async with distributed_lock(f"search:{query_hash}", timeout_seconds=90):
-                # Double-check cache inside lock
-                cached_result = await cache_get(cache_key)
-                if cached_result and cached_result.get("papers") and len(cached_result["papers"]) > 0:
-                    logger.info("Distributed cache hit inside lock for query '%s'", query[:40])
-                    await _apply_cache_hit(cached_result)
-                    return
+            # Callback for graph stages with smooth human-friendly visual pacing
+            async def on_graph_stage(stage: str, progress: int, msg: str) -> None:
+                await cls.update_job(
+                    job_id=job_id,
+                    status="RUNNING",
+                    stage=stage,
+                    progress=progress,
+                    message=msg,
+                )
+                await asyncio.sleep(0.35)
 
-                # Callback for graph stages with smooth human-friendly visual pacing
-                async def on_graph_stage(stage: str, progress: int, msg: str) -> None:
-                    await cls.update_job(
-                        job_id=job_id,
-                        status="RUNNING",
-                        stage=stage,
-                        progress=progress,
-                        message=msg,
-                    )
-                    await asyncio.sleep(0.35)
+            # Execute pipeline inside an isolated DB session
+            with SessionLocal() as db:
+                await on_graph_stage("FETCHING", 35, "Querying arXiv repository and discovering fresh papers...")
 
-                # Execute pipeline inside an isolated DB session
-                with SessionLocal() as db:
-                    await on_graph_stage("FETCHING", 35, "Querying arXiv repository and matching canonical papers...")
+                state = await ResearchGraph.run(
+                    raw_query=query,
+                    max_results=max_results,
+                    generate_pdf=generate_pdf,
+                    generate_synthesis=generate_synthesis,
+                    sort_by=sort_by,
+                    date_range=date_range,
+                    analysis_mode=analysis_mode,
+                    diversify=True,
+                    exclude_urls=exclude_urls,
+                    db=db,
+                    user_id=user_id,
+                    on_stage=on_graph_stage,
+                )
 
-                    state = await ResearchGraph.run(
-                        raw_query=query,
-                        max_results=max_results,
-                        generate_pdf=generate_pdf,
-                        generate_synthesis=generate_synthesis,
-                        db=db,
-                        user_id=user_id,
-                        on_stage=on_graph_stage,
-                    )
+                enriched = state.get("enriched_papers") or []
+                if enriched:
+                    new_urls = [p.get("url") for p in enriched if p.get("url")]
+                    combined_seen = list(dict.fromkeys([*exclude_urls, *new_urls]))[-18:]
+                    await cache_set(seen_key, combined_seen, ttl_seconds=7200)
 
-                    result_payload = {
-                        "query": state["raw_query"],
-                        "optimized_query": state["current_search_query"],
-                        "papers": state["enriched_papers"],
-                        "synthesis": state["synthesis"],
-                        "pdf_filename": state["pdf_filename"],
-                        "search_id": str(state["search_id"]) if state.get("search_id") else None,
-                        "execution_trace": state["execution_trace"],
-                    }
+                result_payload = {
+                    "query": state["raw_query"],
+                    "optimized_query": state["current_search_query"],
+                    "papers": enriched,
+                    "synthesis": state["synthesis"],
+                    "pdf_filename": state["pdf_filename"],
+                    "search_id": str(state["search_id"]) if state.get("search_id") else None,
+                    "execution_trace": state["execution_trace"],
+                }
 
-                    # Cache complete result in Redis (24 hr TTL) ONLY if papers were successfully retrieved
-                    if state.get("enriched_papers") and len(state["enriched_papers"]) > 0:
-                        await cache_set(cache_key, result_payload, ttl_seconds=86400)
-
-                    await cls.update_job(
-                        job_id=job_id,
-                        status="COMPLETED",
-                        stage="COMPLETE",
-                        progress=100,
-                        message="Research analysis successfully completed and saved.",
-                        result=result_payload,
-                    )
+                await cls.update_job(
+                    job_id=job_id,
+                    status="COMPLETED",
+                    stage="COMPLETE",
+                    progress=100,
+                    message="Research analysis successfully completed and saved.",
+                    result=result_payload,
+                )
 
         except Exception as exc:
             logger.exception("Research job %s failed: %s", job_id, exc)
@@ -324,9 +338,19 @@ class JobService:
                 if past["event"] in ("complete", "error"):
                     return
         else:
-            # Emit current status as fallback
+            # Emit current status as a sanitized SSE payload (omit internal fields such as user_id)
             initial_event = "complete" if job["status"] == "COMPLETED" else ("error" if job["status"] == "FAILED" else "progress")
-            yield f"event: {initial_event}\ndata: {json.dumps(job)}\n\n"
+            fallback_payload = {
+                "job_id": job.get("job_id", job_id),
+                "status": job.get("status"),
+                "stage": job.get("stage"),
+                "progress": job.get("progress", 0),
+                "message": job.get("message", ""),
+                "result": job.get("result"),
+                "error": job.get("error"),
+                "timestamp": job.get("updated_at", job.get("created_at")),
+            }
+            yield f"event: {initial_event}\ndata: {json.dumps(fallback_payload)}\n\n"
             if job["status"] in ("COMPLETED", "FAILED"):
                 return
 

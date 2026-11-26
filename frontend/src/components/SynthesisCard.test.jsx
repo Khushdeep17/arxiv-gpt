@@ -64,4 +64,23 @@ describe("SynthesisCard Component", () => {
     expect(screen.queryByText(/Autonomous Execution Timeline/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Targeted arXiv Query/i)).not.toBeInTheDocument();
   });
+
+  test("copies comparative synthesis as structured Markdown", async () => {
+    Object.assign(navigator, {
+      clipboard: {
+        writeText: jest.fn().mockResolvedValue(undefined),
+      },
+    });
+
+    render(<SynthesisCard synthesis={mockSynthesis} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Copy Markdown/i }));
+    expect(await screen.findByText(/Markdown Copied/i)).toBeInTheDocument();
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+      expect.stringContaining("## Executive Meta-Review")
+    );
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+      expect.stringContaining("### Open Research Gaps")
+    );
+  });
 });

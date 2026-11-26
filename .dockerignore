@@ -2,7 +2,7 @@
 .git/
 .gitignore
 
-# Python virtual environments & bytecode
+# Python virtual environments, bytecode & tool caches
 venv/
 .venv/
 **/__pycache__/
@@ -10,28 +10,40 @@ venv/
 **/*.pyo
 **/*.pyd
 .pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
+**/.coverage
+htmlcov/
 
 # Node dependencies and build caches
 **/node_modules/
 frontend/build/
 backend/app/static/
 frontend/.parcel-cache/
+.eslintcache
 evaluation/
 scripts/
 
 # Local secrets & environment files
 .env
 .env.*
-backend/.env
+**/.env
+**/.env.*
 
-# Local runtime logs and data
+# Local runtime logs, databases and data
 logs/
+**/logs/
 backend/logs/
 *.log
 data/
+**/data/
 backend/data/
 *.pdf
+**/*.db
+**/*.sqlite
+**/*.sqlite3
 
 # IDE and OS artifacts
 .vscode/
