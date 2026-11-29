@@ -1,6 +1,6 @@
 {
   "metadata": {
-    "timestamp_utc": "2026-11-28T17:37:17Z",
+    "timestamp_utc": "2026-11-29T09:13:47Z",
     "planner_model": "qwen/qwen3.8-27b",
     "summary_model": "openai/gpt-oss-120b",
     "synthesis_model": "openai/gpt-oss-120b",
@@ -53,7 +53,38 @@
     "top1_match_pct": 100.0,
     "tfidf_cosine_mean": 0.217
   },
-  "ablation": {},
-  "critic_loop": {},
-  "deep_dive": {}
+  "ablation": {
+    "batch_3": {
+      "n_queries": 1,
+      "seq_e2e_avg_s": 7.26,
+      "par_e2e_avg_s": 11.21,
+      "seq_e2e_p95_s": 7.26,
+      "par_e2e_p95_s": 11.21,
+      "e2e_speedup_x": 0.65,
+      "e2e_latency_drop_pct": -54.5,
+      "seq_llm_avg_s": 6.4,
+      "par_llm_avg_s": 10.35,
+      "llm_speedup_x": 0.62
+    }
+  },
+  "critic_loop": {
+    "n_queries": 4,
+    "refine_triggered_count": 1,
+    "recovered_count": 1,
+    "recovery_rate_pct": 100.0,
+    "overall_success_count": 4
+  },
+  "deep_dive": {
+    "n_papers": 4,
+    "avg_pdf_pages": 22.8,
+    "avg_raw_chars": 89321,
+    "avg_sliced_chars": 13488,
+    "avg_budget_reduction_pct": 81.0,
+    "avg_pdf_to_card_compression_x": 17.6,
+    "avg_abs_words": 196.8,
+    "avg_full_words": 737.5,
+    "avg_detail_gain_x": 3.78,
+    "full_non_fallback_pct": 100.0,
+    "full_numeric_grounding_pct": 98.7
+  }
 }
