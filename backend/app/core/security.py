@@ -1,4 +1,6 @@
 import logging
+import threading
+import time
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
@@ -15,8 +17,23 @@ logger = logging.getLogger(__name__)
 _password_hasher = PasswordHasher()
 
 ACCESS_TOKEN_TYPE = "access"
+PASSWORD_RESET_TOKEN_TYPE = "password_reset"
 DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES = settings.ACCESS_TOKEN_EXPIRE_MINUTES
 DEFAULT_JWT_ALGORITHM = settings.JWT_ALGORITHM
+
+_ts_lock = threading.Lock()
+_last_ts_ns = 0
+
+
+def next_timestamp_ns() -> int:
+    """Returns a strictly monotonic nanosecond timestamp for fine-grained token ordering."""
+    global _last_ts_ns
+    with _ts_lock:
+        now_ns = time.time_ns()
+        if now_ns <= _last_ts_ns:
+            now_ns = _last_ts_ns + 1
+        _last_ts_ns = now_ns
+        return now_ns
 
 
 def hash_password(password: str) -> str:
@@ -104,6 +121,7 @@ def create_access_token(
     payload: Dict[str, Any] = {
         "sub": str(subject),
         "iat": now,
+        "iat_ns": next_timestamp_ns(),
         "exp": expire,
         "type": ACCESS_TOKEN_TYPE,
         "jti": str(uuid.uuid4()),
@@ -112,11 +130,76 @@ def create_access_token(
     if extra_claims:
         # Prevent callers from accidentally overwriting critical security claims
         filtered_extra = {
-            k: v for k, v in extra_claims.items() if k not in ("sub", "iat", "exp", "type")
+            k: v for k, v in extra_claims.items() if k not in ("sub", "iat", "iat_ns", "exp", "type")
         }
         payload.update(filtered_extra)
 
     return jwt.encode(payload, effective_secret, algorithm=effective_algorithm)
+
+
+def create_password_reset_token(email: str) -> str:
+    """Creates a short-lived JWT for password reset (default 15-minute TTL).
+
+    Uses a dedicated ``type`` claim of ``'password_reset'`` so these tokens
+    are cryptographically distinguished from access tokens and cannot be
+    misused as Bearer credentials.
+    """
+    if not email or not str(email).strip():
+        raise ValueError("Email must be a non-empty string.")
+
+    secret = settings.get_jwt_secret_key()
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)
+
+    payload: Dict[str, Any] = {
+        "sub": email.strip().lower(),
+        "type": PASSWORD_RESET_TOKEN_TYPE,
+        "iat": now,
+        "exp": expire,
+        "jti": str(uuid.uuid4()),
+    }
+    return jwt.encode(payload, secret, algorithm=settings.JWT_ALGORITHM)
+
+
+def decode_password_reset_token(token: str) -> Optional[Dict[str, Any]]:
+    """Validates a password-reset JWT and returns its decoded payload, or None on failure."""
+    if not token or not isinstance(token, str):
+        return None
+
+    try:
+        secret = settings.get_jwt_secret_key()
+        payload = jwt.decode(
+            token,
+            secret,
+            algorithms=[settings.JWT_ALGORITHM],
+            options={
+                "require": ["exp", "iat", "sub"],
+                "verify_exp": True,
+                "verify_iat": True,
+                "verify_signature": True,
+            },
+        )
+        if payload.get("type") != PASSWORD_RESET_TOKEN_TYPE:
+            return None
+        email = payload.get("sub")
+        if not email or not str(email).strip():
+            return None
+        payload["sub"] = str(email).strip().lower()
+        return payload
+    except Exception:
+        return None
+
+
+def verify_password_reset_token(token: str) -> Optional[str]:
+    """Validates a password-reset JWT and returns the email (sub) on success.
+
+    Returns None on any failure (expired, invalid signature, wrong type).
+    Never raises — callers receive None and should return HTTP 400.
+    """
+    payload = decode_password_reset_token(token)
+    if not payload:
+        return None
+    return payload["sub"]
 
 
 def decode_access_token(

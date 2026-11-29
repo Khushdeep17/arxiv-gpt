@@ -1,0 +1,8 @@
+{
+  "timestamp_utc": "2026-11-28T17:37:17Z",
+  "planner_model": "qwen/qwen3.8-27b",
+  "summary_model": "openai/gpt-oss-120b",
+  "synthesis_model": "openai/gpt-oss-120b",
+  "summary_prompt_version": "v2.0",
+  "groq_semaphore_cap": 3
+}

@@ -85,6 +85,7 @@ class JobService:
         cached = await cache_get(f"job:state:{job_id}")
         if cached:
             cls._jobs[job_id] = cached
+            cls._prune_in_memory_jobs()
             return cached
 
         return None
@@ -249,7 +250,7 @@ class JobService:
             seen_raw = await cache_get(seen_key)
             exclude_urls = seen_raw if isinstance(seen_raw, list) else []
 
-            # Callback for graph stages with smooth human-friendly visual pacing
+            # Callback for graph stages
             async def on_graph_stage(stage: str, progress: int, msg: str) -> None:
                 await cls.update_job(
                     job_id=job_id,
@@ -258,7 +259,6 @@ class JobService:
                     progress=progress,
                     message=msg,
                 )
-                await asyncio.sleep(0.35)
 
             # Execute pipeline inside an isolated DB session
             with SessionLocal() as db:
@@ -330,35 +330,48 @@ class JobService:
             yield f"event: error\ndata: {json.dumps({'error': 'Job not found'})}\n\n"
             return
 
-        # 1. Replay past events in order so the client never misses intermediate progress stages
-        past_events = job.get("events", [])
-        if past_events:
-            for past in past_events:
-                yield f"event: {past['event']}\ndata: {json.dumps(past['data'])}\n\n"
-                if past["event"] in ("complete", "error"):
-                    return
-        else:
-            # Emit current status as a sanitized SSE payload (omit internal fields such as user_id)
-            initial_event = "complete" if job["status"] == "COMPLETED" else ("error" if job["status"] == "FAILED" else "progress")
-            fallback_payload = {
-                "job_id": job.get("job_id", job_id),
-                "status": job.get("status"),
-                "stage": job.get("stage"),
-                "progress": job.get("progress", 0),
-                "message": job.get("message", ""),
-                "result": job.get("result"),
-                "error": job.get("error"),
-                "timestamp": job.get("updated_at", job.get("created_at")),
-            }
-            yield f"event: {initial_event}\ndata: {json.dumps(fallback_payload)}\n\n"
-            if job["status"] in ("COMPLETED", "FAILED"):
-                return
-
-        # 2. Register for subsequent live updates
+        # Register subscriber BEFORE yielding replays so events emitted during yield aren't lost
         queue: asyncio.Queue = asyncio.Queue()
         cls._get_subscribers(job_id).add(queue)
+        seen_event_count = 0
 
         try:
+            # 1. Replay past events in order so the client never misses intermediate progress stages
+            past_events = list(job.get("events", []))
+            if past_events:
+                for past in past_events:
+                    seen_event_count += 1
+                    yield f"event: {past['event']}\ndata: {json.dumps(past['data'])}\n\n"
+                    if past["event"] in ("complete", "error"):
+                        return
+            else:
+                # Emit current status as a sanitized SSE payload (omit internal fields such as user_id)
+                initial_event = "complete" if job["status"] == "COMPLETED" else ("error" if job["status"] == "FAILED" else "progress")
+                fallback_payload = {
+                    "job_id": job.get("job_id", job_id),
+                    "status": job.get("status"),
+                    "stage": job.get("stage"),
+                    "progress": job.get("progress", 0),
+                    "message": job.get("message", ""),
+                    "result": job.get("result"),
+                    "error": job.get("error"),
+                    "timestamp": job.get("updated_at", job.get("created_at")),
+                }
+                yield f"event: {initial_event}\ndata: {json.dumps(fallback_payload)}\n\n"
+                if job["status"] in ("COMPLETED", "FAILED"):
+                    return
+
+            # Drain any events queued while yielding replays before entering wait loop
+            while not queue.empty():
+                payload = queue.get_nowait()
+                if payload["event"] in ("complete", "error"):
+                    yield f"event: {payload['event']}\ndata: {json.dumps(payload['data'])}\n\n"
+                    return
+                if seen_event_count < len(job.get("events", [])):
+                    seen_event_count += 1
+                    yield f"event: {payload['event']}\ndata: {json.dumps(payload['data'])}\n\n"
+
+            # 2. Stream subsequent live updates
             while True:
                 # Wait for next event with a periodic heartbeat to keep connection alive
                 try:
@@ -367,6 +380,22 @@ class JobService:
                     if payload["event"] in ("complete", "error"):
                         break
                 except asyncio.TimeoutError:
+                    # Re-check job state in case terminal update completed outside queue
+                    latest = await cls.get_job(job_id)
+                    if latest and latest.get("status") in ("COMPLETED", "FAILED"):
+                        term_event = "complete" if latest["status"] == "COMPLETED" else "error"
+                        term_payload = {
+                            "job_id": latest.get("job_id", job_id),
+                            "status": latest.get("status"),
+                            "stage": latest.get("stage"),
+                            "progress": latest.get("progress", 100),
+                            "message": latest.get("message", ""),
+                            "result": latest.get("result"),
+                            "error": latest.get("error"),
+                            "timestamp": latest.get("updated_at", latest.get("created_at")),
+                        }
+                        yield f"event: {term_event}\ndata: {json.dumps(term_payload)}\n\n"
+                        break
                     # Heartbeat comment to prevent client timeout
                     yield ": ping\n\n"
         finally:

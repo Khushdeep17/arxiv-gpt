@@ -135,8 +135,13 @@ class TestEndpointRateLimiting(unittest.TestCase):
 
         ip_a = f"198.51.100.{uuid.uuid4().hex[:6]}"
         ip_b = f"198.51.100.{uuid.uuid4().hex[:6]}"
+        allowed_origin = (
+            settings.CORS_ORIGINS[0]
+            if settings.CORS_ORIGINS and settings.CORS_ORIGINS[0] != "*"
+            else "http://localhost:3000"
+        )
         base_headers = {
-            "Origin": "http://localhost:3000",
+            "Origin": allowed_origin,
             "X-Test-Enforce-Rate-Limit": "1",
         }
 
@@ -147,7 +152,7 @@ class TestEndpointRateLimiting(unittest.TestCase):
 
             blocked_res = self.client.get("/auth/me", headers={**base_headers, "X-Forwarded-For": ip_a})
             self.assertEqual(blocked_res.status_code, 429)
-            self.assertEqual(blocked_res.headers.get("access-control-allow-origin"), "http://localhost:3000")
+            self.assertEqual(blocked_res.headers.get("access-control-allow-origin"), allowed_origin)
             self.assertIn("Retry-After", blocked_res.headers.get("access-control-expose-headers", ""))
             self.assertIn("x-request-id", {k.lower() for k in blocked_res.headers.keys()})
 
@@ -204,6 +209,120 @@ class TestEndpointRateLimiting(unittest.TestCase):
                 mock_client.zrem.assert_awaited_once()
 
         _run(_verify())
+
+    def test_06_fake_bearer_headers_cannot_bypass_guest_rate_limit(self):
+        """Rotating bogus Bearer tokens must fall back to client IP guest quota (no bypass/escalation)."""
+        ip_auth = f"198.51.100.{uuid.uuid4().hex[:6]}"
+        ip_ai = f"198.51.100.{uuid.uuid4().hex[:6]}"
+        with patch("app.core.redis.get_redis_client", return_value=None):
+            # 1. Public auth endpoint (/auth/forgot-password, guest_limit=10) ignores forged Bearer tokens
+            for i in range(10):
+                res = self.client.post(
+                    "/auth/forgot-password",
+                    json={"email": f"nobody{i}@nonexistent-example.com"},
+                    headers={
+                        "X-Test-Enforce-Rate-Limit": "1",
+                        "X-Forwarded-For": ip_auth,
+                        "Authorization": f"Bearer forged.jwt.token.{i}.{uuid.uuid4().hex[:6]}",
+                    },
+                )
+                self.assertEqual(res.status_code, 200, res.text)
+
+            blocked_auth = self.client.post(
+                "/auth/forgot-password",
+                json={"email": "nobody11@nonexistent-example.com"},
+                headers={
+                    "X-Test-Enforce-Rate-Limit": "1",
+                    "X-Forwarded-For": ip_auth,
+                    "Authorization": f"Bearer brand.new.forged.token.{uuid.uuid4().hex[:6]}",
+                },
+            )
+            self.assertEqual(blocked_auth.status_code, 429, blocked_auth.text)
+
+            # 2. Expensive AI route (/research/jobs, guest_limit=3) throttles after 3 calls despite forged tokens
+            for i in range(3):
+                res_ai = self.client.post(
+                    "/api/v1/research/jobs",
+                    json={"query": f"fake bearer test {i}", "max_results": 2},
+                    headers={
+                        "X-Test-Enforce-Rate-Limit": "1",
+                        "X-Forwarded-For": ip_ai,
+                        "Authorization": f"Bearer forged.ai.token.{i}.{uuid.uuid4().hex[:6]}",
+                    },
+                )
+                self.assertEqual(res_ai.status_code, 401, res_ai.text)
+
+            blocked_ai = self.client.post(
+                "/api/v1/research/jobs",
+                json={"query": "fake bearer bypass attempt", "max_results": 2},
+                headers={
+                    "X-Test-Enforce-Rate-Limit": "1",
+                    "X-Forwarded-For": ip_ai,
+                    "Authorization": f"Bearer brand.new.forged.ai.{uuid.uuid4().hex[:6]}",
+                },
+            )
+            self.assertEqual(blocked_ai.status_code, 429, blocked_ai.text)
+
+    @patch.object(JobService, "_execute_job", new_callable=AsyncMock)
+    def test_07_spoofed_leftmost_xff_cannot_bypass_rate_limit_and_respects_trusted_hops(self, mock_exec):
+        """Client-controlled leftmost X-Forwarded-For hops must not bypass rate limits."""
+        from app.core.config import settings
+        from app.core.rate_limit import get_client_ip
+        from starlette.requests import Request
+
+        proxy_ip = f"198.51.100.{uuid.uuid4().hex[:6]}"
+        for i in range(3):
+            res = self.client.post(
+                "/api/v1/research/jobs",
+                json={"query": f"xff spoof test {i}", "max_results": 2},
+                headers={
+                    "X-Test-Enforce-Rate-Limit": "1",
+                    "X-Forwarded-For": f"10.0.0.{i + 1}, {proxy_ip}",
+                },
+            )
+            self.assertEqual(res.status_code, 202)
+
+        blocked = self.client.post(
+            "/api/v1/research/jobs",
+            json={"query": "xff spoof test blocked", "max_results": 2},
+            headers={
+                "X-Test-Enforce-Rate-Limit": "1",
+                "X-Forwarded-For": f"10.0.0.99, {proxy_ip}",
+            },
+        )
+        self.assertEqual(blocked.status_code, 429)
+
+        # Unversioned duplicate /research/* alias is removed
+        alias_res = self.client.post(
+            "/research/jobs",
+            json={"query": "alias removed", "max_results": 2},
+        )
+        self.assertIn(alias_res.status_code, (404, 405))
+
+        # Verify TRUSTED_PROXY_HOPS selects hops[-N] cleanly
+        req = Request({
+            "type": "http",
+            "headers": [(b"x-forwarded-for", b"spoofed, 203.0.113.45, 172.16.0.1")],
+        })
+        with patch.object(settings, "TRUSTED_PROXY_HOPS", 2):
+            self.assertEqual(get_client_ip(req), "203.0.113.45")
+        with patch.object(settings, "TRUSTED_PROXY_HOPS", 1):
+            self.assertEqual(get_client_ip(req), "172.16.0.1")
+
+    @patch("app.api.routes.PDFService.generate", return_value="arxiv_gpt_rate_test.pdf")
+    def test_08_pdf_endpoint_enforces_guest_rate_limit(self, mock_pdf):
+        """POST /api/v1/research/pdf enforces 5 req/min guest rate limit."""
+        ip_pdf = f"198.51.100.{uuid.uuid4().hex[:6]}"
+        headers = {"X-Test-Enforce-Rate-Limit": "1", "X-Forwarded-For": ip_pdf}
+        payload = {
+            "query": "pdf rate limit test",
+            "papers": [{"title": "Paper", "url": "https://arxiv.org/abs/2601.00001", "summary": {"tldr": "T"}}],
+        }
+        for _ in range(5):
+            res = self.client.post("/api/v1/research/pdf", json=payload, headers=headers)
+            self.assertEqual(res.status_code, 200)
+        blocked = self.client.post("/api/v1/research/pdf", json=payload, headers=headers)
+        self.assertEqual(blocked.status_code, 429)
 
 
 if __name__ == "__main__":

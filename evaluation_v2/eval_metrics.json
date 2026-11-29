@@ -1,0 +1,59 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-11-28T17:37:17Z",
+    "planner_model": "qwen/qwen3.8-27b",
+    "summary_model": "openai/gpt-oss-120b",
+    "synthesis_model": "openai/gpt-oss-120b",
+    "summary_prompt_version": "v2.0",
+    "groq_semaphore_cap": 3
+  },
+  "dataset": {
+    "n_queries": 20,
+    "n_successful": 20,
+    "frontend_pool_queries": 16,
+    "total_papers_evaluated": 60
+  },
+  "latency": {
+    "search_avg_s": 8.6,
+    "search_p50_s": 5.33,
+    "search_p90_s": 9.11,
+    "search_p95_s": 20.37,
+    "search_min_s": 2.74,
+    "search_max_s": 63.06,
+    "stage_means_s": {
+      "plan_query": 1.18,
+      "fetch_papers": 0.8,
+      "evaluate_and_refine": 0.84,
+      "parallel_summarize": 5.78
+    }
+  },
+  "quality": {
+    "pipeline_reliability_pct": 100.0,
+    "pydantic_valid_pct": 100.0,
+    "non_fallback_pct": 100.0,
+    "avg_completeness_pct": 100.0,
+    "synthesis_valid_pct": 100.0,
+    "synthesis_non_fallback_pct": 100.0,
+    "avg_source_words": 164.0,
+    "avg_summary_words": 199.0,
+    "abstract_to_card_ratio_x": 0.83,
+    "checked_numbers": 57,
+    "grounded_numbers": 55,
+    "numeric_grounding_pct": 96.5
+  },
+  "synthesis": {
+    "n_queries": 8,
+    "avg_s": 2.11,
+    "e2e_with_synthesis_avg_s": 8.42,
+    "valid_pct": 100.0,
+    "non_fallback_pct": 100.0
+  },
+  "retrieval": {
+    "term_hit_rate_pct": 100.0,
+    "top1_match_pct": 100.0,
+    "tfidf_cosine_mean": 0.217
+  },
+  "ablation": {},
+  "critic_loop": {},
+  "deep_dive": {}
+}

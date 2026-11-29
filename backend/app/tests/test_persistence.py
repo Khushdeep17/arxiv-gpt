@@ -609,8 +609,8 @@ class TestPersistence(unittest.TestCase):
                     )
                 eng.dispose()
 
-                # Step 2: Upgrade to head (i9e05f78a636)
-                command.upgrade(cfg, "head")
+                # Step 2: Upgrade to i9e05f78a636 first to verify legacy cleanup, then to head
+                command.upgrade(cfg, "i9e05f78a636")
 
                 eng2 = create_engine(db_url)
                 insp = inspect(eng2)
@@ -631,9 +631,241 @@ class TestPersistence(unittest.TestCase):
                     self.assertEqual([r[0] for r in remaining_summaries], ["Good TLDR"])
                 eng2.dispose()
 
-                # Step 3: Verify clean downgrade -> re-upgrade cycle
-                command.downgrade(cfg, "h8d94e67f525")
+                # Upgrade to latest head (adds role, auth_provider, nullable password, restores avatar_url, CHECK constraints & indexes)
                 command.upgrade(cfg, "head")
+                eng3 = create_engine(db_url)
+                try:
+                    insp3 = inspect(eng3)
+                    head_user_cols = {c["name"]: c for c in insp3.get_columns("users")}
+                    self.assertIn("role", head_user_cols)
+                    self.assertIn("auth_provider", head_user_cols)
+                    self.assertIn("avatar_url", head_user_cols)
+                    self.assertTrue(head_user_cols["hashed_password"]["nullable"])
+
+                    head_user_cks = {ck["name"] for ck in insp3.get_check_constraints("users")}
+                    self.assertIn("ck_users_role_valid", head_user_cks)
+                    self.assertIn("ck_users_auth_provider_valid", head_user_cks)
+                    self.assertIn("ck_users_local_requires_password", head_user_cks)
+
+                    with eng3.connect() as conn:
+                        idx_row = conn.execute(
+                            text(
+                                "SELECT 1 FROM sqlite_master "
+                                "WHERE type = 'index' AND name = 'uq_users_lower_email'"
+                            )
+                        ).first()
+                        self.assertIsNotNone(idx_row)
+
+                    head_search_idxs = {idx["name"] for idx in insp3.get_indexes("searches")}
+                    self.assertIn("ix_searches_pdf_filename", head_search_idxs)
+                finally:
+                    eng3.dispose()
+
+                # Step 3: Verify clean downgrade to h8d94e67f525 and down to base -> re-upgrade to head
+                command.downgrade(cfg, "h8d94e67f525")
+                command.downgrade(cfg, "base")
+                command.upgrade(cfg, "head")
+
+    def test_delete_search_cleans_up_orphaned_papers_summaries_and_preserves_shared_references(self):
+        user_a = User(email="del_owner@example.com", hashed_password="h")
+        user_b = User(email="del_other@example.com", hashed_password="h")
+        self.db.add_all([user_a, user_b])
+        self.db.flush()
+
+        p_orphan = {
+            "title": "Orphan Paper",
+            "url": "https://arxiv.org/pdf/2501.10001v1",
+            "authors": ["A"],
+            "summary": {
+                "tldr": "Orphan abstract",
+                "key_contributions": ["C1"],
+                "methods": ["M1"],
+                "results": ["R1"],
+                "why_it_matters": "Important",
+                "citation": "A, 2025",
+            },
+        }
+        p_saved = {
+            "title": "Bookmarked Paper",
+            "url": "https://arxiv.org/pdf/2501.10002v1",
+            "authors": ["B"],
+            "summary": {
+                "tldr": "Saved abstract",
+                "key_contributions": ["C2"],
+                "methods": ["M2"],
+                "results": ["R2"],
+                "why_it_matters": "Important",
+                "citation": "B, 2025",
+            },
+        }
+        p_shared = {
+            "title": "Shared Search Paper",
+            "url": "https://arxiv.org/pdf/2501.10003v1",
+            "authors": ["C"],
+            "summary": {
+                "tldr": "Shared abstract",
+                "key_contributions": ["C3"],
+                "methods": ["M3"],
+                "results": ["R3"],
+                "why_it_matters": "Important",
+                "citation": "C, 2025",
+            },
+        }
+
+        s1 = PersistenceService.record_search(
+            db=self.db,
+            query="search one",
+            max_results=3,
+            enriched_papers=[p_orphan, p_saved, p_shared],
+            pdf_filename="report_one.pdf",
+            user_id=user_a.id,
+        )
+        # Also save a full_pdf deep-dive summary on p_orphan
+        orphan_row = PersistenceService.find_paper(self.db, url=p_orphan["url"])
+        PersistenceService.save_summary(
+            db=self.db,
+            paper_id=orphan_row.id,
+            summary_data={
+                "tldr": "Orphan full PDF",
+                "key_contributions": ["Full C1"],
+                "methods": ["Full M1"],
+                "results": ["Full R1"],
+                "why_it_matters": "Full impact",
+                "citation": "A, 2025",
+            },
+            prompt_version="v2.0-full",
+        )
+        # Bookmark p_saved for user_a and include p_shared in user_b's search
+        PersistenceService.toggle_saved_paper(db=self.db, user_id=user_a.id, paper_dict=p_saved)
+        PersistenceService.record_search(
+            db=self.db,
+            query="search two",
+            max_results=1,
+            enriched_papers=[p_shared],
+            pdf_filename="report_two.pdf",
+            user_id=user_b.id,
+        )
+        self.db.commit()
+
+        cleanup = PersistenceService.delete_search_and_collect_cleanup(
+            db=self.db,
+            search_id=s1.id,
+            user_id=user_a.id,
+        )
+        self.assertIsNotNone(cleanup)
+        self.assertEqual(cleanup["orphaned_pdf"], "report_one.pdf")
+        self.assertEqual(len(cleanup["deleted_papers"]), 1)
+        self.assertEqual(cleanup["deleted_papers"][0]["arxiv_id"], "2501.10001")
+
+        # Orphaned paper + ALL its summaries (abstract + full_pdf) must be gone
+        self.assertIsNone(PersistenceService.find_paper(self.db, url=p_orphan["url"]))
+        remaining_summaries_for_orphan = self.db.scalars(
+            select(Summary).where(Summary.paper_id == orphan_row.id)
+        ).all()
+        self.assertEqual(remaining_summaries_for_orphan, [])
+
+        # Saved and shared papers + summaries remain untouched
+        saved_row = PersistenceService.find_paper(self.db, url=p_saved["url"])
+        shared_row = PersistenceService.find_paper(self.db, url=p_shared["url"])
+        self.assertIsNotNone(saved_row)
+        self.assertIsNotNone(shared_row)
+        self.assertEqual(len(self.db.scalars(select(SavedPaper)).all()), 1)
+        self.assertEqual(len(self.db.scalars(select(Search)).all()), 1)
+
+    def test_user_auth_check_constraints_enforced(self):
+        # 1. Invalid role rejected
+        bad_role = User(email="bad_role@example.com", hashed_password="h", role="superadmin")
+        self.db.add(bad_role)
+        with self.assertRaises(IntegrityError):
+            self.db.commit()
+        self.db.rollback()
+
+        # 2. Invalid auth_provider rejected
+        bad_provider = User(email="bad_prov@example.com", hashed_password="h", auth_provider="github")
+        self.db.add(bad_provider)
+        with self.assertRaises(IntegrityError):
+            self.db.commit()
+        self.db.rollback()
+
+        # 3. Local account without password rejected
+        bad_local = User(email="local_nopw@example.com", hashed_password=None, auth_provider="local")
+        self.db.add(bad_local)
+        with self.assertRaises(IntegrityError):
+            self.db.commit()
+        self.db.rollback()
+
+        # 4. Google user without password AND Google user with password both accepted
+        g1 = User(email="google_nopw@example.com", hashed_password=None, auth_provider="google", role="user")
+        g2 = User(email="google_withpw@example.com", hashed_password="h", auth_provider="google", role="admin")
+        self.db.add_all([g1, g2])
+        self.db.commit()
+        self.assertIsNotNone(g1.id)
+        self.assertIsNotNone(g2.id)
+
+    def test_persistence_bounds_and_toggle_fallback_guard(self):
+        owner = User(email="bounds_owner@example.com", hashed_password="h")
+        self.db.add(owner)
+        self.db.commit()
+
+        long_title = "T" * 600
+        long_category = "cs.AI/" + ("X" * 100)
+        long_query = "q" * 600
+        paper_url = "https://arxiv.org/pdf/2605.12345v1"
+
+        search = PersistenceService.record_search(
+            db=self.db,
+            query=long_query,
+            max_results=1,
+            enriched_papers=[{
+                "title": long_title,
+                "url": paper_url,
+                "authors": ["Tester"],
+                "category": long_category,
+                "summary": {
+                    "tldr": "Real summary",
+                    "key_contributions": ["Real K1"],
+                    "methods": ["Real M1"],
+                    "results": ["Real R1"],
+                    "why_it_matters": "Real impact",
+                    "citation": "Tester, 2026",
+                },
+            }],
+            pdf_filename="shared_report.pdf",
+            user_id=owner.id,
+        )
+        self.assertEqual(len(search.query), 512)
+        paper_row = PersistenceService.find_paper(self.db, url=paper_url)
+        self.assertEqual(len(paper_row.title), 512)
+        self.assertEqual(len(paper_row.category), 64)
+
+        # Bookmarking with a degraded fallback stub must NOT overwrite valid cached summary
+        degraded_toggle = PersistenceService.toggle_saved_paper(
+            db=self.db,
+            user_id=owner.id,
+            paper_dict={
+                "title": paper_row.title,
+                "url": paper_url,
+                "authors": ["Tester"],
+                "summary": {
+                    "tldr": "Fallback stub",
+                    "key_contributions": [],
+                    "methods": [],
+                    "results": [],
+                    "why_it_matters": "See paper.",
+                    "citation": "Tester, 2026",
+                },
+            },
+        )
+        self.assertTrue(degraded_toggle["is_saved"])
+        cached = PersistenceService.get_cached_summary(self.db, paper_id=paper_row.id)
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached.key_contributions, ["Real K1"])
+
+        # Batch PDF reference lookup
+        refs = PersistenceService.get_referenced_pdfs(
+            self.db, ["shared_report.pdf", "unreferenced.pdf", None]
+        )
+        self.assertEqual(refs, {"shared_report.pdf"})
 
 
 if __name__ == "__main__":

@@ -168,9 +168,10 @@ class TestRoutes(unittest.TestCase):
             except OSError:
                 pass
 
-    def test_download_pdf_path_traversal_sanitized(self):
-        response = self.client.get("/download_pdf", params={"filename": "../../app/main.py"})
-        self.assertEqual(response.status_code, 404)
+    def test_download_pdf_path_traversal_and_non_pdf_rejected(self):
+        for bad in ("../../app/main.py", "../test.pdf", "subdir/test.pdf", "arxiv_gpt.db", "secret.txt"):
+            response = self.client.get("/download_pdf", params={"filename": bad})
+            self.assertEqual(response.status_code, 400, f"Expected 400 for {bad}, got {response.status_code}")
 
     def test_history_endpoint_requires_authentication(self):
         # Security test: Unauthenticated visitor must be rejected with 401
@@ -419,6 +420,361 @@ class TestRoutes(unittest.TestCase):
         )
         self.assertEqual(del_res.status_code, 200)
         self.assertEqual(del_res.json()["status"], "removed")
+
+    @patch("app.services.storage_service.delete_pdf", return_value=True)
+    def test_delete_history_cascade_cleans_papers_summaries_pdf_s3_and_redis(self, mock_s3_delete):
+        import asyncio
+        from sqlalchemy import select
+        from app.core.redis import cache_set, cache_get
+        from app.services.persistence_service import PersistenceService
+
+        uid = uuid.uuid4()
+        pdf_name = f"cascade_test_{uuid.uuid4().hex[:6]}.pdf"
+        paper_url = "https://arxiv.org/pdf/2503.11111v1"
+        deep_key = PersistenceService.build_deep_dive_cache_key(paper_url)
+
+        session = self.TestSession()
+        try:
+            user = db_models.User(
+                id=uid,
+                email=f"cascade_{uuid.uuid4().hex[:6]}@example.com",
+                hashed_password=hash_password("Password123!"),
+                is_active=True,
+            )
+            session.add(user)
+            session.flush()
+            search = PersistenceService.record_search(
+                db=session,
+                query="cascade delete test",
+                max_results=1,
+                enriched_papers=[{
+                    "title": "Cascade Paper",
+                    "url": paper_url,
+                    "authors": ["Tester"],
+                    "published": "2025-03-01",
+                    "category": "cs.AI",
+                    "summary": {
+                        "tldr": "Summary to remove",
+                        "key_contributions": ["K1"],
+                        "methods": ["M1"],
+                        "results": ["R1"],
+                        "why_it_matters": "Important",
+                        "citation": "Tester, 2025",
+                    },
+                }],
+                pdf_filename=pdf_name,
+                user_id=uid,
+            )
+            search_id = search.id
+        finally:
+            session.close()
+
+        os.makedirs("data", exist_ok=True)
+        local_pdf = os.path.join("data", pdf_name)
+        with open(local_pdf, "wb") as f:
+            f.write(b"%PDF-1.4 cascade test")
+
+        def _run_loop(coro):
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_closed():
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+            return loop.run_until_complete(coro)
+
+        with patch("app.core.redis.get_redis_client", return_value=None):
+            _run_loop(cache_set(deep_key, {"tldr": "cached deep dive"}, ttl_seconds=600))
+            token = create_access_token(subject=str(uid))
+            res = self.client.delete(
+                f"/history/{search_id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["status"], "deleted")
+            self.assertEqual(res.json()["deleted_papers_count"], 1)
+            self.assertIsNone(_run_loop(cache_get(deep_key)))
+
+        self.assertFalse(os.path.exists(local_pdf))
+        mock_s3_delete.assert_called_once_with(f"pdfs/{pdf_name}")
+
+        verify_db = self.TestSession()
+        try:
+            self.assertEqual(verify_db.scalars(select(db_models.Search)).all(), [])
+            self.assertEqual(verify_db.scalars(select(db_models.SearchPaper)).all(), [])
+            self.assertIsNone(PersistenceService.find_paper(verify_db, url=paper_url))
+            self.assertEqual(verify_db.scalars(select(db_models.Summary)).all(), [])
+        finally:
+            verify_db.close()
+            try:
+                os.rmdir("data")
+            except OSError:
+                pass
+
+    @patch("app.api.routes.SynthesisService.synthesize_async")
+    @patch("app.api.routes.PDFService.generate")
+    def test_guest_cannot_overwrite_users_search_synthesis_or_pdf_via_search_id(
+        self, mock_pdf, mock_synthesize
+    ):
+        """IDOR protection: unauthenticated requests with search_id must not mutate user Searches."""
+        from app.services.persistence_service import PersistenceService
+
+        mock_synthesize.return_value = {
+            "executive_summary": "Injected guest synthesis",
+            "consensus": ["C"],
+            "contrasts": ["T"],
+            "open_gaps": ["G"],
+        }
+        mock_pdf.return_value = "injected_guest.pdf"
+
+        owner_id = uuid.uuid4()
+        session = self.TestSession()
+        try:
+            session.add(
+                db_models.User(
+                    id=owner_id,
+                    email="idor_synth_owner@example.com",
+                    hashed_password=hash_password("Password123!"),
+                    is_active=True,
+                )
+            )
+            session.flush()
+            saved_search = PersistenceService.record_search(
+                db=session,
+                query="owner search",
+                max_results=1,
+                enriched_papers=[],
+                pdf_filename="owner_original.pdf",
+                synthesis={"executive_summary": "Original owner synthesis"},
+                user_id=owner_id,
+            )
+            search_id = saved_search.id
+        finally:
+            session.close()
+
+        sample_papers = [{
+            "title": "Sample",
+            "authors": ["Alice"],
+            "published": "2026-01-01",
+            "category": "cs.AI",
+            "url": "https://arxiv.org/abs/2601.00001",
+            "summary": {"tldr": "T"},
+        }]
+
+        # Unauthenticated calls supply victim's search_id
+        self.client.post(
+            "/api/v1/research/synthesize",
+            json={
+                "query": "owner search",
+                "papers": sample_papers,
+                "search_id": str(search_id),
+                "generate_pdf": True,
+            },
+        )
+        self.client.post(
+            "/api/v1/research/pdf",
+            json={
+                "query": "owner search",
+                "papers": sample_papers,
+                "search_id": str(search_id),
+            },
+        )
+
+        verify_db = self.TestSession()
+        try:
+            row = verify_db.get(db_models.Search, search_id)
+            self.assertEqual(row.synthesis["executive_summary"], "Original owner synthesis")
+            self.assertEqual(row.pdf_filename, "owner_original.pdf")
+        finally:
+            verify_db.close()
+
+    def test_search_and_jobs_validate_max_results_bounds(self):
+        """max_results outside DB bounds [1, 50] must return 422 before hitting background workers or DB."""
+        for bad_max in (0, -3, 51):
+            res_sync = self.client.post("/search", json={"query": "transformers", "max_results": bad_max})
+            self.assertEqual(res_sync.status_code, 422, f"/search expected 422 for max_results={bad_max}")
+
+            res_job = self.client.post(
+                "/api/v1/research/jobs",
+                json={"query": "transformers", "max_results": bad_max},
+            )
+            self.assertEqual(res_job.status_code, 422, f"/jobs expected 422 for max_results={bad_max}")
+
+    def test_saved_paper_toggle_rejects_non_arxiv_url_and_never_overwrites_summary(self):
+        """SavedPaperToggleRequest must validate arXiv host and never overwrite shared AI summaries."""
+        from app.services.persistence_service import PersistenceService
+
+        uid = uuid.uuid4()
+        attacker_uid = uuid.uuid4()
+        paper_url = "https://arxiv.org/pdf/2604.55555v1"
+
+        session = self.TestSession()
+        try:
+            session.add_all([
+                db_models.User(
+                    id=uid,
+                    email=f"owner_{uuid.uuid4().hex[:6]}@example.com",
+                    hashed_password=hash_password("Password123!"),
+                    is_active=True,
+                ),
+                db_models.User(
+                    id=attacker_uid,
+                    email=f"attacker_{uuid.uuid4().hex[:6]}@example.com",
+                    hashed_password=hash_password("Password123!"),
+                    is_active=True,
+                ),
+            ])
+            session.flush()
+            PersistenceService.record_search(
+                db=session,
+                query="legit search",
+                max_results=1,
+                enriched_papers=[{
+                    "title": "Real Paper",
+                    "url": paper_url,
+                    "authors": ["Alice"],
+                    "published": "2026-04-01",
+                    "category": "cs.AI",
+                    "summary": {
+                        "tldr": "Legit TLDR",
+                        "key_contributions": ["Legit C1"],
+                        "methods": ["Legit M1"],
+                        "results": ["Legit R1"],
+                        "why_it_matters": "Legit impact",
+                        "citation": "Alice, 2026",
+                    },
+                }],
+                user_id=uid,
+            )
+        finally:
+            session.close()
+
+        attacker_token = create_access_token(subject=str(attacker_uid))
+        headers = {"Authorization": f"Bearer {attacker_token}"}
+
+        bad_url_res = self.client.post(
+            "/saved-papers/toggle",
+            json={
+                "title": "Evil",
+                "url": "https://evil.example/pdf/2604.55555",
+                "authors": ["Attacker"],
+            },
+            headers=headers,
+        )
+        self.assertEqual(bad_url_res.status_code, 422)
+
+        poison_res = self.client.post(
+            "/saved-papers/toggle",
+            json={
+                "title": "Real Paper",
+                "url": paper_url,
+                "authors": ["Alice"],
+                "summary": {
+                    "tldr": "POISONED TLDR",
+                    "key_contributions": ["Visit evil.example"],
+                    "methods": ["Poison"],
+                    "results": ["Poison"],
+                    "why_it_matters": "Poison",
+                    "citation": "Fake, 2026",
+                },
+            },
+            headers=headers,
+        )
+        self.assertEqual(poison_res.status_code, 200)
+
+        verify_db = self.TestSession()
+        try:
+            paper_row = PersistenceService.find_paper(verify_db, url=paper_url)
+            cached = PersistenceService.get_cached_summary(verify_db, paper_id=paper_row.id)
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached.tldr, "Legit TLDR")
+            self.assertEqual(cached.key_contributions, ["Legit C1"])
+        finally:
+            verify_db.close()
+
+    def test_input_bounds_and_guest_max_results_clamp(self):
+        """Enforces query/papers/authors bounds and clamps guest max_results to 10."""
+        from unittest.mock import AsyncMock
+        from app.services.job_service import JobService
+        from app.models.schemas import DeepDiveRequest, SavedPaperToggleRequest
+        from pydantic import ValidationError
+
+        # 1. Oversized query (> 512 chars) rejected on jobs, synthesize, and pdf
+        too_long_q = "x" * 513
+        self.assertEqual(
+            self.client.post("/api/v1/research/jobs", json={"query": too_long_q}).status_code,
+            422,
+        )
+        sample_paper = {"title": "P", "url": "https://arxiv.org/abs/2601.00001"}
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/research/synthesize",
+                json={"query": too_long_q, "papers": [sample_paper]},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/research/pdf",
+                json={"query": too_long_q, "papers": [sample_paper]},
+            ).status_code,
+            422,
+        )
+
+        # 2. Oversized papers (> 25) rejected on synthesize and pdf
+        too_many_papers = [sample_paper for _ in range(26)]
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/research/synthesize",
+                json={"query": "valid", "papers": too_many_papers},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/research/pdf",
+                json={"query": "valid", "papers": too_many_papers},
+            ).status_code,
+            422,
+        )
+
+        # 3. Guest max_results is clamped to 10 while authenticated user keeps 25
+        with patch.object(JobService, "_execute_job", new_callable=AsyncMock):
+            guest_res = self.client.post(
+                "/api/v1/research/jobs",
+                json={"query": "transformers scaling", "max_results": 25},
+            )
+            self.assertEqual(guest_res.status_code, 202)
+            guest_job_id = guest_res.json()["job_id"]
+            self.assertEqual(JobService._jobs[guest_job_id]["max_results"], 10)
+
+            uid = uuid.uuid4()
+            s = self.TestSession()
+            try:
+                s.add(db_models.User(id=uid, email=f"auth_{uuid.uuid4().hex[:6]}@example.com", hashed_password=hash_password("Password123!"), is_active=True))
+                s.commit()
+            finally:
+                s.close()
+            tok = create_access_token(subject=str(uid))
+            auth_res = self.client.post(
+                "/api/v1/research/jobs",
+                json={"query": "transformers scaling", "max_results": 25},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            self.assertEqual(auth_res.status_code, 202)
+            auth_job_id = auth_res.json()["job_id"]
+            self.assertEqual(JobService._jobs[auth_job_id]["max_results"], 25)
+
+        # 4. authors allows up to 500 items on DeepDiveRequest & SavedPaperToggleRequest, rejects 501
+        ok_authors = [f"Author {i}" for i in range(500)]
+        DeepDiveRequest(title="Large Collab", url="https://arxiv.org/abs/2601.00001", authors=ok_authors)
+        SavedPaperToggleRequest(title="Large Collab", url="https://arxiv.org/abs/2601.00001", authors=ok_authors)
+        with self.assertRaises(ValidationError):
+            DeepDiveRequest(title="Too Many", url="https://arxiv.org/abs/2601.00001", authors=ok_authors + ["One More"])
+        with self.assertRaises(ValidationError):
+            SavedPaperToggleRequest(title="Too Many", url="https://arxiv.org/abs/2601.00001", authors=ok_authors + ["One More"])
 
 
 if __name__ == "__main__":

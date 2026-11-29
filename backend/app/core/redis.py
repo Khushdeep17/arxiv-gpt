@@ -4,11 +4,11 @@ import logging
 import math
 import time
 import uuid
-from contextlib import asynccontextmanager
-from typing import Any, AsyncGenerator, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import redis.asyncio as aioredis
 from app.core.config import settings
+from app.core.security import next_timestamp_ns
 
 logger = logging.getLogger(__name__)
 
@@ -19,9 +19,11 @@ _loop_clients: Dict[asyncio.AbstractEventLoop, aioredis.Redis] = {}
 
 # In-memory fallbacks when Redis is not configured or temporarily unreachable
 _in_memory_cache: Dict[str, Tuple[float, Any]] = {}  # key -> (expiry_timestamp, value)
-_in_memory_locks: Dict[str, asyncio.Lock] = {}
 _in_memory_rate_limits: Dict[str, list[float]] = {}  # key -> list of request timestamps
 _in_memory_token_blacklist: Dict[str, float] = {}  # token_hash -> expiry_timestamp
+_in_memory_session_revocations: Dict[str, Tuple[float, int]] = {}  # user_id -> (expiry_ts, revoked_ns)
+_in_memory_cache_hits: int = 0
+_in_memory_cache_misses: int = 0
 
 
 def _get_current_loop() -> Optional[asyncio.AbstractEventLoop]:
@@ -107,13 +109,16 @@ async def cache_get(key: str) -> Optional[Any]:
             logger.warning("Redis cache_get failed for '%s': %s", key, exc)
 
     # In-memory fallback
+    global _in_memory_cache_hits, _in_memory_cache_misses
     now = time.time()
     cached = _in_memory_cache.get(key)
     if cached is not None:
         expires_at, data = cached
         if now < expires_at:
+            _in_memory_cache_hits += 1
             return data
         _in_memory_cache.pop(key, None)
+    _in_memory_cache_misses += 1
     return None
 
 
@@ -150,48 +155,6 @@ async def cache_delete(key: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Distributed Locking (Thundering Herd / Cache Stampede Prevention)
-# ---------------------------------------------------------------------------
-@asynccontextmanager
-async def distributed_lock(
-    lock_name: str,
-    timeout_seconds: int = 60,
-    blocking_timeout: float = 15.0,
-) -> AsyncGenerator[bool, None]:
-    """
-    Acquires a distributed lock using Redis, or falls back to an asyncio.Lock.
-    Ensures identical queries executed concurrently only perform a single LLM inference.
-    """
-    client = await get_redis_client()
-    if client is not None:
-        lock = client.lock(f"lock:{lock_name}", timeout=timeout_seconds, blocking_timeout=blocking_timeout)
-        acquired = False
-        try:
-            acquired = await lock.acquire()
-            yield acquired
-        finally:
-            if acquired:
-                try:
-                    await lock.release()
-                except Exception as exc:
-                    logger.debug("Redis lock release exception: %s", exc)
-        return
-
-    # In-memory lock fallback
-    if lock_name not in _in_memory_locks:
-        _in_memory_locks[lock_name] = asyncio.Lock()
-    local_lock = _in_memory_locks[lock_name]
-    try:
-        await asyncio.wait_for(local_lock.acquire(), timeout=blocking_timeout)
-        try:
-            yield True
-        finally:
-            local_lock.release()
-    except asyncio.TimeoutError:
-        yield False
-
-
-# ---------------------------------------------------------------------------
 # Token Blacklist & Session Revocation (Production Auth Hardening)
 # ---------------------------------------------------------------------------
 async def blacklist_token(token_identifier: str, ttl_seconds: int) -> None:
@@ -205,7 +168,12 @@ async def blacklist_token(token_identifier: str, ttl_seconds: int) -> None:
         except Exception as exc:
             logger.warning("Redis token blacklist write failed: %s", exc)
 
-    _in_memory_token_blacklist[token_identifier] = time.time() + ttl_seconds
+    now = time.time()
+    if len(_in_memory_token_blacklist) > 5000:
+        expired = [k for k, exp in _in_memory_token_blacklist.items() if exp <= now]
+        for k in expired:
+            _in_memory_token_blacklist.pop(k, None)
+    _in_memory_token_blacklist[token_identifier] = now + ttl_seconds
 
 
 async def is_token_blacklisted(token_identifier: str) -> bool:
@@ -215,7 +183,8 @@ async def is_token_blacklisted(token_identifier: str) -> bool:
     if client is not None:
         try:
             val = await client.get(key)
-            return val is not None
+            if val is not None:
+                return True
         except Exception as exc:
             logger.warning("Redis token blacklist check failed: %s", exc)
 
@@ -226,6 +195,83 @@ async def is_token_blacklisted(token_identifier: str) -> bool:
             return True
         _in_memory_token_blacklist.pop(token_identifier, None)
     return False
+
+
+async def invalidate_user_sessions(user_id: str, ttl_seconds: Optional[int] = None) -> None:
+    """Marks all access tokens issued at or before now for user_id as revoked."""
+    revoked_ns = next_timestamp_ns()
+    effective_ttl = ttl_seconds or max(3600, settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60 + 120)
+    key = f"session:revoked_before:{user_id}"
+
+    client = await get_redis_client()
+    if client is not None:
+        try:
+            await client.set(key, str(revoked_ns), ex=max(60, effective_ttl))
+            return
+        except Exception as exc:
+            logger.warning("Redis session invalidation failed for user %s: %s", user_id, exc)
+
+    now = time.time()
+    if len(_in_memory_session_revocations) > 5000:
+        expired = [uid for uid, (exp, _) in _in_memory_session_revocations.items() if exp <= now]
+        for uid in expired:
+            _in_memory_session_revocations.pop(uid, None)
+    _in_memory_session_revocations[str(user_id)] = (now + effective_ttl, revoked_ns)
+
+
+async def is_user_session_revoked(
+    user_id: str,
+    token_iat_ns: Optional[int],
+    token_iat: Optional[Any],
+) -> bool:
+    """Returns True if the token was issued at or before the user's last session invalidation."""
+    revoked_ns: Optional[int] = None
+    key = f"session:revoked_before:{user_id}"
+
+    client = await get_redis_client()
+    if client is not None:
+        try:
+            val = await client.get(key)
+            if val is not None:
+                revoked_ns = int(val)
+        except Exception as exc:
+            logger.warning("Redis session revocation check failed for user %s: %s", user_id, exc)
+
+    entry = _in_memory_session_revocations.get(str(user_id))
+    if entry is not None:
+        exp, stored_ns = entry
+        if time.time() < exp:
+            revoked_ns = max(revoked_ns, stored_ns) if revoked_ns is not None else stored_ns
+        else:
+            _in_memory_session_revocations.pop(str(user_id), None)
+
+    if revoked_ns is None:
+        return False
+
+    if token_iat_ns is not None:
+        token_ns = int(token_iat_ns)
+    elif token_iat is not None:
+        token_ns = int(float(token_iat) * 1_000_000_000)
+    else:
+        return True
+
+    return token_ns <= revoked_ns
+
+
+def get_in_memory_cache_stats() -> Dict[str, Any]:
+    """Returns basic in-memory cache & blacklist telemetry for admin metrics."""
+    now = time.time()
+    active_cache = sum(1 for exp, _ in _in_memory_cache.values() if exp > now)
+    active_blacklist = sum(1 for exp in _in_memory_token_blacklist.values() if exp > now)
+    total_ops = _in_memory_cache_hits + _in_memory_cache_misses
+    hit_rate = round((_in_memory_cache_hits / total_ops) * 100, 2) if total_ops > 0 else 0.0
+    return {
+        "hits": _in_memory_cache_hits,
+        "misses": _in_memory_cache_misses,
+        "hit_rate_percent": hit_rate,
+        "cached_entries": active_cache,
+        "blacklisted_tokens": active_blacklist,
+    }
 
 
 # ---------------------------------------------------------------------------

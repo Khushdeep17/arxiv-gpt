@@ -12,6 +12,13 @@
     <link rel="apple-touch-icon" href="%PUBLIC_URL%/logo192.png" />
     <link rel="manifest" href="%PUBLIC_URL%/manifest.json" />
     <title>arXiv-GPT — AI Research Assistant</title>
+    <!--
+      Google Identity Services — required for "Continue with Google" sign-in.
+      Loads asynchronously (defer) so it never blocks page rendering.
+      The client_id below is initialized at runtime by LoginPage / RegisterPage
+      via window.google.accounts.id.initialize().
+    -->
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
   </head>
   <body>
     <noscript>You need to enable JavaScript to run this app.</noscript>

@@ -1,0 +1,9 @@
+query,tier,synthesis_s,e2e_with_synthesis_s,synthesis_valid,synthesis_non_fallback
+Parameter-Efficient Fine-Tuning with LoRA,A_LLM,2.161,4.903,True,True
+Mixture of Experts (MoE) in Large Language Models,A_LLM,2.098,20.222,True,True
+Vision Transformers in Computer Vision,B_Vision,2.271,10.378,True,True
+Diffusion Models for Generative Image Synthesis,B_Vision,2.064,7.463,True,True
+Distributed Training and Pipeline Parallelism,C_Systems,2.453,7.256,True,True
+Zero-Knowledge Proofs in Decentralized Systems,C_Systems,1.976,5.239,True,True
+Graph Neural Networks for Recommendation Systems,D_Cross,2.093,5.057,True,True
+State Space Models and Mamba Architectures,D_Cross,1.749,6.804,True,True

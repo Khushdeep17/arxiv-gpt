@@ -25,7 +25,7 @@ from app.models.schemas import (
 from app.models.db_models import User
 from app.agent.research_agent import ResearchAgent
 from app.core.config import settings
-from app.core.redis import cache_get, cache_set
+from app.core.redis import cache_delete, cache_get, cache_set
 from app.db.session import get_db
 from app.services.persistence_service import PersistenceService
 from app.services.job_service import JobService
@@ -55,12 +55,6 @@ router = APIRouter()
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(rate_limit(guest_limit=3, user_limit=8, window_seconds=60))],
 )
-@router.post(
-    "/research/jobs",
-    response_model=ResearchJobSubmitResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(rate_limit(guest_limit=3, user_limit=8, window_seconds=60))],
-)
 async def submit_research_job(
     request: SearchRequest,
     current_user: Optional[User] = Depends(get_optional_current_user),
@@ -73,10 +67,13 @@ async def submit_research_job(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Query too short (minimum 3 characters)")
 
     user_id = current_user.id if current_user else None
+    effective_max_results = (
+        request.max_results if current_user is not None else min(request.max_results, 10)
+    )
 
     job = JobService.submit_job(
         query=request.query,
-        max_results=request.max_results,
+        max_results=effective_max_results,
         generate_pdf=request.generate_pdf,
         generate_synthesis=request.generate_synthesis,
         sort_by=request.sort_by,
@@ -88,7 +85,6 @@ async def submit_research_job(
 
 
 @router.get("/api/v1/research/jobs/{job_id}/stream")
-@router.get("/research/jobs/{job_id}/stream")
 async def stream_job_events(job_id: str):
     """
     Server-Sent Events (SSE) endpoint providing real-time stage progression updates:
@@ -107,10 +103,6 @@ async def stream_job_events(job_id: str):
 
 @router.get(
     "/api/v1/research/jobs/{job_id}",
-    response_model=ResearchJobStatusResponse,
-)
-@router.get(
-    "/research/jobs/{job_id}",
     response_model=ResearchJobStatusResponse,
 )
 async def get_job_status(job_id: str):
@@ -166,11 +158,6 @@ async def search(
     response_model=SynthesizeResponse,
     dependencies=[Depends(rate_limit(guest_limit=3, user_limit=8, window_seconds=60))],
 )
-@router.post(
-    "/research/synthesize",
-    response_model=SynthesizeResponse,
-    dependencies=[Depends(rate_limit(guest_limit=3, user_limit=8, window_seconds=60))],
-)
 async def synthesize_papers(
     request: SynthesizeRequest,
     current_user: Optional[User] = Depends(get_optional_current_user),
@@ -208,14 +195,13 @@ async def synthesize_papers(
         except Exception as exc:
             logger.warning("PDF compilation failed during synthesis (non-fatal): %s", exc)
 
-    if request.search_id:
-        user_id = current_user.id if current_user else None
+    if request.search_id and current_user is not None:
         PersistenceService.update_search_synthesis(
             db=db,
             search_id=request.search_id,
             synthesis=synthesis,
             pdf_filename=pdf_filename,
-            user_id=user_id,
+            user_id=current_user.id,
         )
 
     return {
@@ -224,8 +210,11 @@ async def synthesize_papers(
     }
 
 
-@router.post("/api/v1/research/pdf", response_model=GeneratePdfResponse)
-@router.post("/research/pdf", response_model=GeneratePdfResponse)
+@router.post(
+    "/api/v1/research/pdf",
+    response_model=GeneratePdfResponse,
+    dependencies=[Depends(rate_limit(guest_limit=5, user_limit=15, window_seconds=60))],
+)
 def generate_pdf_report(
     request: GeneratePdfRequest,
     current_user: Optional[User] = Depends(get_optional_current_user),
@@ -253,13 +242,12 @@ def generate_pdf_report(
     except Exception as exc:
         logger.warning("S3 upload skipped (non-fatal) in generate_pdf: %s", exc)
 
-    if request.search_id:
-        user_id = current_user.id if current_user else None
+    if request.search_id and current_user is not None:
         PersistenceService.update_search_pdf(
             db=db,
             search_id=request.search_id,
             pdf_filename=pdf_filename,
-            user_id=user_id,
+            user_id=current_user.id,
         )
 
     return {"pdf_filename": pdf_filename}
@@ -267,11 +255,6 @@ def generate_pdf_report(
 
 @router.post(
     "/api/v1/research/deep-dive",
-    response_model=DeepDiveResponse,
-    dependencies=[Depends(rate_limit(guest_limit=6, user_limit=15, window_seconds=60))],
-)
-@router.post(
-    "/research/deep-dive",
     response_model=DeepDiveResponse,
     dependencies=[Depends(rate_limit(guest_limit=6, user_limit=15, window_seconds=60))],
 )
@@ -286,8 +269,7 @@ async def deep_dive_paper(
     without requiring any PostgreSQL schema changes.
     """
     full_prompt_version = f"{settings.SUMMARY_PROMPT_VERSION}-full"
-    canonical_id = PersistenceService.extract_arxiv_id(request.url) or request.url.strip()
-    redis_key = f"cache:deep_dive:{hashlib.sha256(f'{canonical_id}:{settings.SUMMARY_MODEL_NAME}:{full_prompt_version}'.encode('utf-8')).hexdigest()[:16]}"
+    redis_key = PersistenceService.build_deep_dive_cache_key(request.url)
 
     # 1. Check PostgreSQL Summary cache first
     try:
@@ -407,9 +389,18 @@ async def deep_dive_paper(
 @router.get("/download_pdf")
 @router.get("/api/v1/download_pdf")
 def download_pdf(filename: str = Query(...), resolve: bool = Query(default=False)):
-    safe = os.path.basename(filename.replace("\\", "/")).strip()
-    if not safe or safe in (".", ".."):
+    raw = filename.strip()
+    if (
+        not raw
+        or raw in (".", "..")
+        or "/" in raw
+        or "\\" in raw
+        or ".." in raw
+        or "\x00" in raw
+        or not raw.lower().endswith(".pdf")
+    ):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid PDF filename")
+    safe = raw
 
     # --- S3 path: resolve URL or redirect to temporary presigned URL ---
     if storage_service.is_s3_configured():
@@ -427,19 +418,7 @@ def download_pdf(filename: str = Query(...), resolve: bool = Query(default=False
             )
 
     # --- Local-disk fallback ---
-    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    candidates = [
-        os.path.join("data", safe),
-        os.path.join("arxiv-gpt", "data", safe),
-        os.path.join("arxiv-gpt", "backend", "data", safe),
-        os.path.join(base_dir, "data", safe),
-        os.path.join(os.path.dirname(base_dir), "data", safe),
-    ]
-    path = None
-    for c in candidates:
-        if os.path.isfile(c):
-            path = c
-            break
+    path = storage_service.find_local_pdf_path(safe)
 
     if not path:
         raise HTTPException(404, "PDF not found")
@@ -494,24 +473,59 @@ def update_history_item(
     return updated
 
 
+async def purge_deleted_search_artifacts(
+    deleted_papers: list,
+    orphaned_pdfs: list[str],
+) -> None:
+    """Remove unreferenced local/S3 PDFs and Redis deep-dive caches after DB cascade."""
+    for pdf_name in orphaned_pdfs:
+        if not pdf_name:
+            continue
+        safe = os.path.basename(pdf_name.replace("\\", "/")).strip()
+        if safe and safe not in (".", ".."):
+            await asyncio.to_thread(storage_service.delete_local_pdf, safe)
+            await asyncio.to_thread(storage_service.delete_pdf, f"pdfs/{safe}")
+
+    cache_keys = set()
+    for meta in deleted_papers:
+        if meta.get("url"):
+            cache_keys.add(PersistenceService.build_deep_dive_cache_key(meta["url"]))
+        if meta.get("arxiv_id"):
+            cache_keys.add(PersistenceService.build_deep_dive_cache_key(meta["arxiv_id"]))
+    for key in cache_keys:
+        await cache_delete(key)
+
+
 @router.delete("/history/{search_id}")
-def delete_history_item(
+async def delete_history_item(
     search_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
-    Permanently deletes a search history item and its ranked paper associations.
+    Permanently deletes a search history item along with all unreferenced papers,
+    summaries, synthesis, PDF reports, and cached deep-dive entries.
     Guarded by authenticated user ownership.
     """
-    deleted = PersistenceService.delete_search(
+    cleanup = PersistenceService.delete_search_and_collect_cleanup(
         db=db,
         search_id=search_id,
         user_id=current_user.id,
     )
-    if not deleted:
+    if not cleanup:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Search history item not found")
-    return {"status": "deleted", "search_id": str(search_id)}
+
+    orphaned_pdfs = [cleanup["orphaned_pdf"]] if cleanup.get("orphaned_pdf") else []
+    await purge_deleted_search_artifacts(
+        deleted_papers=cleanup.get("deleted_papers") or [],
+        orphaned_pdfs=orphaned_pdfs,
+    )
+
+    return {
+        "status": "deleted",
+        "search_id": str(search_id),
+        "deleted_papers_count": len(cleanup.get("deleted_papers") or []),
+    }
 
 
 # ---------------------------------------------------------------------------

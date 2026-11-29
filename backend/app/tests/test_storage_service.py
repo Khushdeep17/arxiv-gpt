@@ -314,9 +314,47 @@ class TestDownloadPdfRouteWithS3(unittest.TestCase):
 
     @patch("app.services.storage_service.is_s3_configured", return_value=False)
     def test_invalid_empty_or_dot_filename_returns_400(self, mock_configured):
-        for bad in ("", ".", "..", "///"):
+        for bad in ("", ".", "..", "///", "arxiv_gpt.db", "notes.txt", "nested/report.pdf"):
             response = self.client.get("/download_pdf", params={"filename": bad})
             self.assertEqual(response.status_code, 400)
+
+    @patch("app.services.storage_service._BUCKET", "test-bucket")
+    @patch("app.services.storage_service._client")
+    def test_delete_pdf_calls_s3_delete_object(self, mock_client_fn):
+        mock_s3 = MagicMock()
+        mock_client_fn.return_value = mock_s3
+
+        from app.services.storage_service import delete_pdf
+
+        self.assertTrue(delete_pdf("pdfs/old_report.pdf"))
+        mock_s3.delete_object.assert_called_once_with(
+            Bucket="test-bucket", Key="pdfs/old_report.pdf"
+        )
+
+    @patch("app.services.storage_service._BUCKET", None)
+    def test_delete_pdf_returns_false_when_not_configured(self):
+        from app.services.storage_service import delete_pdf
+
+        self.assertFalse(delete_pdf("pdfs/old_report.pdf"))
+
+    def test_delete_local_pdf_removes_file(self):
+        from app.services.storage_service import delete_local_pdf
+
+        os.makedirs("data", exist_ok=True)
+        fname = "delete_local_test.pdf"
+        fpath = os.path.join("data", fname)
+        with open(fpath, "wb") as f:
+            f.write(b"%PDF-1.4 delete")
+        try:
+            self.assertTrue(delete_local_pdf(fname))
+            self.assertFalse(os.path.exists(fpath))
+        finally:
+            if os.path.exists(fpath):
+                os.remove(fpath)
+            try:
+                os.rmdir("data")
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

@@ -1,2 +1,0 @@
-# Evaluation & Benchmarking dependencies (outside core production container)
-numpy==1.26.4

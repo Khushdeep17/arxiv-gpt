@@ -32,13 +32,20 @@ class User(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
-    hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
+    hashed_password: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     full_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    avatar_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(50), default="user", nullable=False)
+    auth_provider: Mapped[str] = mapped_column(String(50), default="local", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
     )
+
+    @property
+    def has_password(self) -> bool:
+        return self.hashed_password is not None
 
     searches: Mapped[List["Search"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
@@ -49,6 +56,12 @@ class User(Base):
 
     __table_args__ = (
         Index("uq_users_lower_email", func.lower(email), unique=True),
+        CheckConstraint("role IN ('user', 'admin')", name="ck_users_role_valid"),
+        CheckConstraint("auth_provider IN ('local', 'google')", name="ck_users_auth_provider_valid"),
+        CheckConstraint(
+            "auth_provider <> 'local' OR hashed_password IS NOT NULL",
+            name="ck_users_local_requires_password",
+        ),
     )
 
 
@@ -116,7 +129,7 @@ class Search(Base):
     is_pinned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     optimized_query: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     max_results: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
-    pdf_filename: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    pdf_filename: Mapped[Optional[str]] = mapped_column(String(255), index=True, nullable=True)
     synthesis: Mapped[Optional[dict]] = mapped_column(JSONType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False, index=True)
 

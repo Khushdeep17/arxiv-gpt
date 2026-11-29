@@ -20,6 +20,11 @@ jest.mock("../services/api", () => ({
   loginUser: jest.fn(),
   registerUser: jest.fn(),
   fetchCurrentUser: jest.fn(),
+  logoutUser: jest.fn().mockResolvedValue({}),
+  googleAuth: jest.fn(),
+  fetchAuthConfig: jest.fn().mockResolvedValue({
+    data: { google_enabled: false, google_client_id: null },
+  }),
 }));
 
 import {
@@ -27,6 +32,7 @@ import {
   loginUser,
   registerUser,
   fetchCurrentUser,
+  googleAuth,
 } from "../services/api";
 
 import { AuthProvider, useAuth } from "./AuthContext";
@@ -191,7 +197,7 @@ describe("logout()", () => {
     await waitFor(() => expect(captured.current.loading).toBe(false));
     expect(captured.current.isAuthenticated).toBe(true);
 
-    act(() => { captured.current.logout(); });
+    await act(async () => { await captured.current.logout(); });
 
     expect(captured.current.isAuthenticated).toBe(false);
     expect(captured.current.user).toBeNull();
@@ -215,6 +221,41 @@ describe("logout()", () => {
     expect(captured.current.isAuthenticated).toBe(false);
     expect(captured.current.user).toBeNull();
     expect(captured.current.token).toBeNull();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────
+// 5. Google OAuth & RBAC isAdmin helper
+// ─────────────────────────────────────────────────────────────────
+describe("loginWithGoogle() and isAdmin", () => {
+  beforeEach(() => {
+    tokenStorage.clear();
+    jest.clearAllMocks();
+  });
+
+  test("sets token, user, and isAdmin=true for admin Google user", async () => {
+    const adminUser = {
+      id: "uuid-admin",
+      email: "admin@gmail.com",
+      role: "admin",
+      auth_provider: "google",
+      is_active: true,
+    };
+    googleAuth.mockResolvedValueOnce({
+      data: { access_token: "tok-google", token_type: "bearer", user: adminUser },
+    });
+
+    const { captured } = renderWithProvider(() => {});
+    await waitFor(() => expect(captured.current.loading).toBe(false));
+
+    await act(async () => {
+      await captured.current.loginWithGoogle({ id_token: "mock-id-token" });
+    });
+
+    expect(googleAuth).toHaveBeenCalledWith({ id_token: "mock-id-token" });
+    expect(captured.current.isAuthenticated).toBe(true);
+    expect(captured.current.isAdmin).toBe(true);
+    expect(tokenStorage.get()).toBe("tok-google");
   });
 });
 

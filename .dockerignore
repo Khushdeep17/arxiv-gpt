@@ -24,6 +24,7 @@ backend/app/static/
 frontend/.parcel-cache/
 .eslintcache
 evaluation/
+evaluation_v2/
 scripts/
 
 # Local secrets & environment files

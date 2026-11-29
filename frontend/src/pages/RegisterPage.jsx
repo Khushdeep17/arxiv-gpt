@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Link, useNavigate, Navigate } from "react-router-dom";
 import { BookOpen, Eye, EyeOff, AlertCircle, ArrowRight, Loader2 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import GoogleSignInButton from "../components/GoogleSignInButton";
 
 export default function RegisterPage() {
   const { register, isAuthenticated, loading: authLoading } = useAuth();
@@ -102,6 +103,24 @@ export default function RegisterPage() {
               <span>{error}</span>
             </div>
           )}
+
+          {/* Google Sign-Up */}
+          <div className="mb-5">
+            <GoogleSignInButton
+              onSuccess={() => navigate("/workspace")}
+              onError={setError}
+              disabled={pending}
+            />
+          </div>
+
+          <div className="relative mb-5">
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full border-t border-dark-border-subtle" />
+            </div>
+            <div className="relative flex justify-center text-xs text-dark-muted">
+              <span className="bg-dark-card px-3">or create account with email</span>
+            </div>
+          </div>
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <div>

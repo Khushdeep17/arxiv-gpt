@@ -143,6 +143,22 @@ class Settings:
     ENABLE_RATE_LIMITER: bool = os.getenv("ENABLE_RATE_LIMITER", "true").lower() in ("true", "1")
     RATE_LIMIT_AUTH_PER_MINUTE: int = parse_int_env("RATE_LIMIT_AUTH_PER_MINUTE", 60)
     RATE_LIMIT_ANON_PER_MINUTE: int = parse_int_env("RATE_LIMIT_ANON_PER_MINUTE", 20)
+    TRUSTED_PROXY_HOPS: int = parse_int_env("TRUSTED_PROXY_HOPS", 1)
+
+    # Google OAuth2 (optional — omit to disable Google Sign-In)
+    GOOGLE_CLIENT_ID: str | None = os.getenv("GOOGLE_CLIENT_ID")
+    GOOGLE_CLIENT_SECRET: str | None = os.getenv("GOOGLE_CLIENT_SECRET")
+    GOOGLE_REDIRECT_URI: str = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:3000/auth/google/callback")
+
+    # Resend Email Service (optional — falls back to console logging in dev)
+    RESEND_API_KEY: str | None = os.getenv("RESEND_API_KEY")
+    RESEND_FROM_EMAIL: str = os.getenv("RESEND_FROM_EMAIL", "onboarding@resend.dev")
+
+    # Frontend Base URL (used for password-reset links in emails)
+    FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/") or "http://localhost:3000"
+
+    # Password reset JWT TTL (minutes)
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = parse_int_env("PASSWORD_RESET_TOKEN_EXPIRE_MINUTES", 15)
 
     def __init__(
         self,
@@ -162,7 +178,7 @@ class Settings:
     def get_jwt_secret_key(self) -> str:
         """
         Returns the validated JWT signing secret key.
-        Raises RuntimeError if the key is missing or blank, preventing silent fallback to insecure defaults.
+        Raises RuntimeError if missing, blank, placeholder, or shorter than 32 characters.
         """
         if not self.JWT_SECRET_KEY or not self.JWT_SECRET_KEY.strip():
             raise RuntimeError(
@@ -170,7 +186,23 @@ class Settings:
                 "Authentication operations require a valid signing key. "
                 "Configure JWT_SECRET_KEY in your environment or .env file."
             )
-        return self.JWT_SECRET_KEY.strip()
+        secret = self.JWT_SECRET_KEY.strip()
+        lower_secret = secret.lower()
+        if lower_secret in (
+            "replace_with_a_secure_random_32_character_string_here",
+            "changeme",
+            "secret",
+            "your-secret-key",
+        ) or lower_secret.startswith("replace_with_"):
+            raise RuntimeError(
+                "JWT_SECRET_KEY is using an insecure placeholder value. "
+                "Configure a strong random signing secret (at least 32 characters)."
+            )
+        if len(secret) < 32:
+            raise RuntimeError(
+                "JWT_SECRET_KEY must be at least 32 characters long."
+            )
+        return secret
 
 
 settings = Settings()

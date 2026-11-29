@@ -16,7 +16,6 @@ from app.main import app as fastapi_app
 from app.core.security import create_access_token, hash_password
 from app.core.redis import (
     check_rate_limit,
-    distributed_lock,
     blacklist_token,
     is_token_blacklisted,
     cache_set,
@@ -169,23 +168,6 @@ class TestSDEFeatures(unittest.TestCase):
             self.assertEqual(res, {"status": "ok", "value": 42})
         _run(_test())
 
-    def test_distributed_lock_mutual_exclusion(self):
-        """Ensures distributed lock enforces serial access."""
-        async def _test():
-            lock_name = f"test_lock_{uuid.uuid4().hex[:8]}"
-            order = []
-
-            async def worker(w_id, delay):
-                async with distributed_lock(lock_name, timeout_seconds=5):
-                    order.append(f"start_{w_id}")
-                    await asyncio.sleep(delay)
-                    order.append(f"end_{w_id}")
-
-            await asyncio.gather(worker("A", 0.05), worker("B", 0.05))
-            # Start of B must come after End of A (or vice versa)
-            self.assertEqual(order[1], order[0].replace("start", "end"))
-        _run(_test())
-
     def test_sliding_window_rate_limiter(self):
         """Validates rate limit ceiling and window sliding."""
         async def _test():
@@ -244,7 +226,7 @@ class TestSDEFeatures(unittest.TestCase):
         self.assertIn("revoked", me_after_logout.json()["detail"].lower())
 
     def test_account_profile_update(self):
-        """Tests PATCH /auth/profile updating full_name cleanly."""
+        """Tests PATCH /auth/profile updating full_name and avatar_url cleanly."""
         db = self.TestSession()
         user = db_models.User(
             email="profile_update@example.com",
@@ -260,13 +242,14 @@ class TestSDEFeatures(unittest.TestCase):
         headers = {"Authorization": f"Bearer {token}"}
         res = self.client.patch(
             "/auth/profile",
-            json={"full_name": "New Khushdeep"},
+            json={"full_name": "New Khushdeep", "avatar_url": "https://example.com/pfp.png"},
             headers=headers,
         )
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["full_name"], "New Khushdeep")
-        self.assertNotIn("avatar_url", data)
+        self.assertEqual(data["avatar_url"], "https://example.com/pfp.png")
+        self.assertTrue(data["has_password"])
 
     def test_password_change_revokes_old_session(self):
         """Verifies password change updates hash and invalidates old token."""
@@ -310,10 +293,27 @@ class TestSDEFeatures(unittest.TestCase):
         db.refresh(user)
         user_id = user.id
 
-        # Attach a Search history row to verify CASCADE deletion (no orphaned rows left)
-        search = db_models.Search(user_id=user_id, query="cascade cleanup query", max_results=2)
-        db.add(search)
-        db.commit()
+        # Attach a Search + Paper + Summary to verify complete cascade + orphan cleanup
+        from app.services.persistence_service import PersistenceService
+        PersistenceService.record_search(
+            db=db,
+            query="cascade cleanup query",
+            max_results=1,
+            enriched_papers=[{
+                "title": "User Delete Orphan Paper",
+                "url": "https://arxiv.org/pdf/2504.22222v1",
+                "authors": ["Tester"],
+                "summary": {
+                    "tldr": "User orphan summary",
+                    "key_contributions": ["C1"],
+                    "methods": ["M1"],
+                    "results": ["R1"],
+                    "why_it_matters": "Impact",
+                    "citation": "Tester, 2025",
+                },
+            }],
+            user_id=user_id,
+        )
         token = create_access_token(str(user_id))
         db.close()
 
@@ -321,7 +321,7 @@ class TestSDEFeatures(unittest.TestCase):
         del_res = self.client.delete("/auth/account", headers=headers)
         self.assertEqual(del_res.status_code, 204)
 
-        # Verify search rows owned by deleted user were cascade-deleted cleanly
+        # Verify search rows, orphaned papers, and summaries were cascade-deleted cleanly
         verify_db = self.TestSession()
         try:
             from sqlalchemy import select
@@ -329,6 +329,8 @@ class TestSDEFeatures(unittest.TestCase):
                 select(db_models.Search).where(db_models.Search.query == "cascade cleanup query")
             ).all()
             self.assertEqual(remaining_searches, [])
+            self.assertIsNone(PersistenceService.find_paper(verify_db, url="https://arxiv.org/pdf/2504.22222v1"))
+            self.assertEqual(verify_db.scalars(select(db_models.Summary)).all(), [])
         finally:
             verify_db.close()
 
@@ -547,3 +549,45 @@ class TestSDEFeatures(unittest.TestCase):
             self.assertEqual(data["status"], "COMPLETED")
         finally:
             JobService._jobs.pop(job_id, None)
+
+    def test_blacklist_and_session_revocation_never_fail_open_after_redis_recovery(self):
+        """Tokens revoked during transient Redis outage remain blocked after Redis reconnects."""
+        from unittest.mock import MagicMock
+        from app.core.redis import (
+            _in_memory_session_revocations,
+            _in_memory_token_blacklist,
+            invalidate_user_sessions,
+            is_user_session_revoked,
+        )
+
+        failing_redis = MagicMock()
+        failing_redis.set = AsyncMock(side_effect=RuntimeError("Redis transient write timeout"))
+
+        recovered_redis = MagicMock()
+        recovered_redis.get = AsyncMock(return_value=None)
+
+        tok_jti = f"jti-{uuid.uuid4().hex[:8]}"
+        uid = str(uuid.uuid4())
+        tok = create_access_token(subject=uid)
+
+        async def _verify():
+            from app.core.security import decode_access_token
+            payload = decode_access_token(tok)
+
+            # 1. Transient Redis failure falls back to memory for both token & session revocation
+            with patch("app.core.redis.get_redis_client", return_value=failing_redis):
+                await blacklist_token(tok_jti, ttl_seconds=120)
+                await invalidate_user_sessions(uid, ttl_seconds=120)
+
+            # 2. After Redis recovers (returning None for both keys), checks MUST still enforce fallback entries
+            with patch("app.core.redis.get_redis_client", return_value=recovered_redis):
+                self.assertTrue(await is_token_blacklisted(tok_jti))
+                self.assertTrue(
+                    await is_user_session_revoked(uid, payload.get("iat_ns"), payload.get("iat"))
+                )
+
+        try:
+            _run(_verify())
+        finally:
+            _in_memory_token_blacklist.pop(tok_jti, None)
+            _in_memory_session_revocations.pop(uid, None)

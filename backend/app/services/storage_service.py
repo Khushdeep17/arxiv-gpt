@@ -10,9 +10,10 @@ Design philosophy (mirrored from VoiceForge):
 """
 
 import logging
+import os
 import re
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import boto3
 from botocore.config import Config
@@ -147,3 +148,63 @@ def upload_and_get_presigned_url(local_path: str) -> dict:
     presigned = get_presigned_url(key, check_exists=False)
 
     return {"s3_uri": s3_uri, "presigned_url": presigned}
+
+
+def delete_pdf(s3_key: str) -> bool:
+    """Delete a PDF object from S3 if configured. Never raises on failure."""
+    if not is_s3_configured() or not s3_key:
+        return False
+
+    try:
+        _client().delete_object(Bucket=_BUCKET, Key=s3_key)
+        logger.info("Deleted S3 object %s", s3_key)
+        return True
+    except (BotoCoreError, ClientError, NoCredentialsError) as exc:
+        logger.warning("S3 delete failed for %s: %s", s3_key, exc)
+        return False
+
+
+def local_pdf_candidates(safe_filename: str) -> List[str]:
+    """Return ordered candidate local disk paths for a sanitized PDF filename."""
+    raw = (safe_filename or "").strip()
+    if (
+        not raw
+        or raw in (".", "..")
+        or "/" in raw
+        or "\\" in raw
+        or ".." in raw
+        or "\x00" in raw
+        or not raw.lower().endswith(".pdf")
+    ):
+        return []
+    safe = raw
+    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return [
+        os.path.join("data", safe),
+        os.path.join("arxiv-gpt", "data", safe),
+        os.path.join("arxiv-gpt", "backend", "data", safe),
+        os.path.join(base_dir, "data", safe),
+        os.path.join(os.path.dirname(base_dir), "data", safe),
+    ]
+
+
+def find_local_pdf_path(safe_filename: str) -> Optional[str]:
+    """Return the first existing regular file path for a local PDF report."""
+    for candidate in local_pdf_candidates(safe_filename):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def delete_local_pdf(filename: str) -> bool:
+    """Delete a generated PDF report from local data directories if present."""
+    deleted_any = False
+    for candidate in dict.fromkeys(os.path.abspath(p) for p in local_pdf_candidates(filename)):
+        if os.path.isfile(candidate):
+            try:
+                os.remove(candidate)
+                logger.info("Deleted local PDF report %s", candidate)
+                deleted_any = True
+            except OSError as exc:
+                logger.warning("Failed to delete local PDF %s: %s", candidate, exc)
+    return deleted_any

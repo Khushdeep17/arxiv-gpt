@@ -70,6 +70,16 @@ class PDFService:
         return safe
 
     @staticmethod
+    def _sanitize_pdf_href(raw_url):
+        """Allow only HTTP(S) links and escape XML attribute characters for ReportLab."""
+        if not raw_url or not isinstance(raw_url, str):
+            return "#"
+        cleaned = raw_url.strip()
+        if not cleaned.lower().startswith(("http://", "https://")):
+            return "#"
+        return escape(cleaned, {'"': "&quot;", "'": "&apos;"})
+
+    @staticmethod
     def _header_footer(canvas, doc):
         """
         Adds page numbers + footer
@@ -249,9 +259,10 @@ class PDFService:
                 )
 
                 # clickable link
+                safe_href = PDFService._sanitize_pdf_href(paper_url)
                 story.append(
                     Paragraph(
-                        f"<link href='{paper_url}' color='blue'>Open Paper</link>",
+                        f"<link href='{safe_href}' color='blue'>Open Paper</link>",
                         styles["Normal"]
                     )
                 )

@@ -117,6 +117,10 @@ class TestSchemasAndConfig(unittest.TestCase):
         settings = Settings()
         self.assertEqual(settings.JWT_ALGORITHM, "HS256")
         self.assertEqual(settings.ACCESS_TOKEN_EXPIRE_MINUTES, 60)
+        self.assertEqual(settings.GOOGLE_REDIRECT_URI, "http://localhost:3000/auth/google/callback")
+        self.assertEqual(settings.RESEND_FROM_EMAIL, "onboarding@resend.dev")
+        self.assertEqual(settings.FRONTEND_URL, "http://localhost:3000")
+        self.assertEqual(settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES, 15)
 
     def test_missing_jwt_secret_key_raises_runtime_error(self):
         settings = Settings()
@@ -135,6 +139,38 @@ class TestSchemasAndConfig(unittest.TestCase):
         settings = Settings()
         settings.JWT_SECRET_KEY = "mock_super_secret_signing_key_32bytes!"
         self.assertEqual(settings.get_jwt_secret_key(), "mock_super_secret_signing_key_32bytes!")
+
+    def test_placeholder_or_short_jwt_secret_key_raises_runtime_error(self):
+        settings = Settings()
+        for bad_secret in (
+            "replace_with_a_secure_random_32_character_string_here",
+            "short_secret_123",
+        ):
+            settings.JWT_SECRET_KEY = bad_secret
+            with self.assertRaises(RuntimeError):
+                settings.get_jwt_secret_key()
+
+    def test_lifespan_fails_fast_when_jwt_secret_invalid(self):
+        import asyncio
+        from app.core.config import settings as global_settings
+        from app.main import lifespan, app as fastapi_app
+
+        async def _boot():
+            async with lifespan(fastapi_app):
+                pass
+
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_closed():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        with patch.object(global_settings, "JWT_SECRET_KEY", "too_short"):
+            with self.assertRaises(RuntimeError):
+                loop.run_until_complete(_boot())
 
     def test_security_utilities_use_settings_secret_when_configured(self):
         mock_key = "mock_settings_jwt_secret_32_bytes_length!"

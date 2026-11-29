@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   User,
@@ -10,16 +10,52 @@ import {
   Loader2,
   Eye,
   EyeOff,
-  X,
+  Camera,
+  RotateCcw,
+  KeyRound,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import {
+  tokenStorage,
   fetchCurrentUser,
   updateProfile,
+  setPassword,
   changePassword,
   deleteAccount,
   formatApiError,
 } from "../services/api";
+
+/**
+ * Center-crops and resizes a selected image file to a compact 160x160 JPEG Data URL
+ * so profile pictures store safely in PostgreSQL without external S3 dependencies.
+ */
+function resizeImageToDataUrl(file, size = 160) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("Canvas context unavailable."));
+          return;
+        }
+        const minSide = Math.min(img.width, img.height);
+        const sx = (img.width - minSide) / 2;
+        const sy = (img.height - minSide) / 2;
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+        resolve(canvas.toDataURL("image/jpeg", 0.85));
+      };
+      img.onerror = () => reject(new Error("Could not decode image file."));
+      img.src = reader.result;
+    };
+    reader.onerror = () => reject(new Error("Could not read selected file."));
+    reader.readAsDataURL(file);
+  });
+}
 
 export default function SettingsPage() {
   const { user, isAuthenticated, loading: authLoading, logout, updateUserData } = useAuth();
@@ -27,11 +63,14 @@ export default function SettingsPage() {
 
   // Profile Form state
   const [fullName, setFullName] = useState("");
+  const [avatarUrl, setAvatarUrl] = useState("");
+  const [avatarPreviewError, setAvatarPreviewError] = useState(false);
   const [profileSaving, setProfileSaving] = useState(false);
   const [profileSuccess, setProfileSuccess] = useState("");
   const [profileError, setProfileError] = useState("");
+  const fileInputRef = useRef(null);
 
-  // Password Form state
+  // Password Form state (Change existing OR Set initial password for OAuth users)
   const [oldPassword, setOldPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -48,26 +87,65 @@ export default function SettingsPage() {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
 
+  const fetchedProfileRef = useRef(false);
+
+  useEffect(() => {
+    if (user) {
+      setFullName(user.full_name || "");
+      setAvatarUrl(user.avatar_url || "");
+    }
+  }, [user]);
+
   useEffect(() => {
     if (authLoading) return;
     if (!isAuthenticated) {
+      fetchedProfileRef.current = false;
       navigate("/login");
       return;
     }
 
-    if (user) {
-      setFullName(user.full_name || "");
-    }
+    if (fetchedProfileRef.current) return;
+    fetchedProfileRef.current = true;
 
     fetchCurrentUser()
       .then((res) => {
         const data = res.data;
         if (data) {
           setFullName(data.full_name || "");
+          setAvatarUrl(data.avatar_url || "");
+          if (updateUserData) {
+            updateUserData(data);
+          }
         }
       })
       .catch(() => {});
-  }, [isAuthenticated, authLoading, user, navigate]);
+  }, [isAuthenticated, authLoading, updateUserData, navigate]);
+
+  const handleAvatarFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setProfileError("");
+    setProfileSuccess("");
+
+    if (!file.type.startsWith("image/") || file.type === "image/svg+xml") {
+      setProfileError("Please choose a PNG, JPEG, WEBP, or GIF image file.");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setProfileError("Image file must be under 5 MB.");
+      return;
+    }
+
+    try {
+      const dataUrl = await resizeImageToDataUrl(file, 160);
+      setAvatarUrl(dataUrl);
+      setAvatarPreviewError(false);
+    } catch (err) {
+      setProfileError(err?.message || "Failed to process selected image.");
+    } finally {
+      e.target.value = "";
+    }
+  };
 
   const handleUpdateProfile = async (e) => {
     e.preventDefault();
@@ -78,16 +156,62 @@ export default function SettingsPage() {
     try {
       const res = await updateProfile({
         full_name: fullName,
+        avatar_url: avatarUrl.trim() || null,
       });
 
       if (updateUserData) {
         updateUserData(res.data);
       }
+      setAvatarUrl(res.data?.avatar_url || "");
+      setAvatarPreviewError(false);
       setProfileSuccess("Profile updated successfully!");
     } catch (err) {
       setProfileError(formatApiError(err, "Failed to update profile."));
     } finally {
       setProfileSaving(false);
+    }
+  };
+
+  const hasPassword =
+    user?.has_password !== undefined
+      ? Boolean(user.has_password)
+      : user?.auth_provider !== "google";
+
+  const handleSetPassword = async (e) => {
+    e.preventDefault();
+    setPasswordSaving(true);
+    setPasswordSuccess("");
+    setPasswordError("");
+
+    if (newPassword !== confirmPassword) {
+      setPasswordError("New passwords do not match.");
+      setPasswordSaving(false);
+      return;
+    }
+
+    if (newPassword.length < 8) {
+      setPasswordError("Password must be at least 8 characters long.");
+      setPasswordSaving(false);
+      return;
+    }
+
+    try {
+      const res = await setPassword({ new_password: newPassword });
+      if (res.data?.access_token) {
+        tokenStorage.set(res.data.access_token);
+      }
+      if (res.data?.user && updateUserData) {
+        updateUserData(res.data.user);
+      }
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordSuccess(
+        "Local password set! You can now sign in with either Google or Email & Password."
+      );
+    } catch (err) {
+      setPasswordError(formatApiError(err, "Failed to set password."));
+    } finally {
+      setPasswordSaving(false);
     }
   };
 
@@ -189,6 +313,11 @@ export default function SettingsPage() {
           </Link>
 
           <div className="flex items-center gap-2">
+            {user?.role === "admin" && (
+              <span className="text-xs bg-amber-950/60 border border-amber-500/30 text-amber-300 px-3 py-1 rounded-full font-semibold">
+                Admin
+              </span>
+            )}
             <span className="text-xs bg-indigo-950/60 border border-indigo-500/30 text-indigo-300 px-3 py-1 rounded-full font-medium">
               Account Settings
             </span>
@@ -201,22 +330,73 @@ export default function SettingsPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-dark-primary flex items-center gap-2.5">
             <User className="w-6 h-6 text-indigo-400" />
-            Account & Security Settings
+            Account &amp; Security Settings
           </h1>
           <p className="text-xs text-dark-secondary mt-1">
-            Manage your display name and account password credentials.
+            Customize your profile picture, display name, and security credentials.
           </p>
         </div>
 
-        {/* Section 1: Profile Information */}
+        {/* Section 1: Profile Information & Profile Picture */}
         <section className="bg-dark-card border border-dark-border rounded-2xl p-6 shadow-xl space-y-6">
-          <div className="border-b border-dark-border-subtle pb-4 flex items-center justify-between gap-4">
-            <div>
-              <h2 className="text-base font-semibold text-dark-primary">Profile Information</h2>
-              <p className="text-xs text-dark-secondary">Update your display name.</p>
+          <div className="border-b border-dark-border-subtle pb-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              {avatarUrl && !avatarPreviewError ? (
+                <img
+                  src={avatarUrl}
+                  alt={fullName || user?.email || "Profile avatar"}
+                  onError={() => setAvatarPreviewError(true)}
+                  className="w-16 h-16 rounded-2xl object-cover border-2 border-indigo-500/40 shadow-md shrink-0"
+                />
+              ) : (
+                <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white text-lg font-bold shadow-md shrink-0">
+                  {userInitials}
+                </div>
+              )}
+              <div>
+                <h2 className="text-base font-semibold text-dark-primary flex items-center gap-2">
+                  <span>Profile Information</span>
+                  <span className="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full bg-dark-inset border border-dark-border text-dark-secondary">
+                    {user?.auth_provider === "google" ? "Google" : "Local"}
+                  </span>
+                </h2>
+                <p className="text-xs text-dark-secondary mt-0.5">
+                  Upload a profile picture or update your display name.
+                </p>
+              </div>
             </div>
-            <div className="w-11 h-11 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white text-sm font-bold shadow-md shrink-0">
-              {userInitials}
+
+            <div className="flex items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                onChange={handleAvatarFileChange}
+                className="hidden"
+                aria-label="Upload profile picture file"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-dark-border bg-dark-inset hover:bg-dark-subtle text-xs font-medium text-dark-primary transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                <Camera className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Upload Photo</span>
+              </button>
+              {avatarUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAvatarUrl("");
+                    setAvatarPreviewError(false);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-dark-border bg-dark-inset hover:bg-rose-950/30 hover:border-rose-500/30 text-xs font-medium text-dark-secondary hover:text-rose-300 transition-colors cursor-pointer"
+                  title="Remove profile picture"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Remove</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -234,11 +414,12 @@ export default function SettingsPage() {
             </div>
           )}
 
-          <form onSubmit={handleUpdateProfile} className="space-y-6">
-
+          <form onSubmit={handleUpdateProfile} className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="settings-email" className="block text-xs font-medium text-dark-secondary mb-1.5">Email Address</label>
+                <label htmlFor="settings-email" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                  Email Address
+                </label>
                 <input
                   id="settings-email"
                   type="email"
@@ -249,7 +430,9 @@ export default function SettingsPage() {
               </div>
 
               <div>
-                <label htmlFor="settings-fullname" className="block text-xs font-medium text-dark-secondary mb-1.5">Full Name</label>
+                <label htmlFor="settings-fullname" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                  Full Name
+                </label>
                 <input
                   id="settings-fullname"
                   type="text"
@@ -259,6 +442,27 @@ export default function SettingsPage() {
                   className="w-full bg-dark-inset border border-dark-border rounded-xl px-3.5 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
+            </div>
+
+            <div>
+              <label htmlFor="settings-avatar-url" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                Profile Picture URL <span className="text-dark-muted font-normal">(or use Upload Photo above)</span>
+              </label>
+              <input
+                id="settings-avatar-url"
+                type="text"
+                value={avatarUrl.startsWith("data:image/") ? "" : avatarUrl}
+                onChange={(e) => {
+                  setAvatarUrl(e.target.value);
+                  setAvatarPreviewError(false);
+                }}
+                placeholder={
+                  avatarUrl.startsWith("data:image/")
+                    ? "Custom uploaded photo selected (click Save Changes to apply)"
+                    : "https://example.com/avatar.png"
+                }
+                className="w-full bg-dark-inset border border-dark-border rounded-xl px-3.5 py-2.5 text-xs text-dark-primary placeholder:text-dark-muted focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
+              />
             </div>
 
             <div className="flex justify-end">
@@ -274,15 +478,17 @@ export default function SettingsPage() {
           </form>
         </section>
 
-        {/* Section 2: Security & Password with Visibility Toggles */}
+        {/* Section 2: Security & Password (Set Password for Google users, Change Password for local) */}
         <section className="bg-dark-card border border-dark-border rounded-2xl p-6 shadow-xl space-y-6">
           <div className="border-b border-dark-border-subtle pb-4">
             <h2 className="text-base font-semibold text-dark-primary flex items-center gap-2">
               <Shield className="w-4 h-4 text-indigo-400" />
-              Security & Password
+              {hasPassword ? "Security & Password" : "Set Local Password"}
             </h2>
-            <p className="text-xs text-slate-400">
-              Update your account password. Once changed, you will be automatically logged out.
+            <p className="text-xs text-slate-400 mt-0.5">
+              {hasPassword
+                ? "Update your account password. Once changed, you will be automatically logged out."
+                : "You signed in with Google and don't have a local password yet. Set one below to also sign in with Email & Password."}
             </p>
           </div>
 
@@ -300,87 +506,164 @@ export default function SettingsPage() {
             </div>
           )}
 
-          <form onSubmit={handleChangePassword} className="space-y-4">
-            <div>
-              <label htmlFor="settings-old-password" className="block text-xs font-medium text-dark-secondary mb-1.5">Current Password</label>
-              <div className="relative">
-                <input
-                  id="settings-old-password"
-                  type={showOldPassword ? "text" : "password"}
-                  required
-                  value={oldPassword}
-                  onChange={(e) => setOldPassword(e.target.value)}
-                  className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
-                />
+          {!hasPassword ? (
+            <form onSubmit={handleSetPassword} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="settings-set-new-password" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                    New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="settings-set-new-password"
+                      type={showNewPassword ? "text" : "password"}
+                      required
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Min. 8 characters"
+                      className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword(!showNewPassword)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      aria-label={showNewPassword ? "Hide password" : "Show password"}
+                    >
+                      {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="settings-set-confirm-password" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                    Confirm New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="settings-set-confirm-password"
+                      type={showConfirmPassword ? "text" : "password"}
+                      required
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      aria-label={showConfirmPassword ? "Hide password" : "Show password"}
+                    >
+                      {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-2">
                 <button
-                  type="button"
-                  onClick={() => setShowOldPassword(!showOldPassword)}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                  aria-label={showOldPassword ? "Hide password" : "Show password"}
+                  type="submit"
+                  disabled={passwordSaving}
+                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                 >
-                  {showOldPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  {passwordSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <KeyRound className="w-3.5 h-3.5" />
+                  )}
+                  Set Password
                 </button>
               </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            </form>
+          ) : (
+            <form onSubmit={handleChangePassword} className="space-y-4">
               <div>
-                <label htmlFor="settings-new-password" className="block text-xs font-medium text-dark-secondary mb-1.5">New Password</label>
+                <label htmlFor="settings-old-password" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                  Current Password
+                </label>
                 <div className="relative">
                   <input
-                    id="settings-new-password"
-                    type={showNewPassword ? "text" : "password"}
+                    id="settings-old-password"
+                    type={showOldPassword ? "text" : "password"}
                     required
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Min. 8 characters"
+                    value={oldPassword}
+                    onChange={(e) => setOldPassword(e.target.value)}
                     className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowNewPassword(!showNewPassword)}
+                    onClick={() => setShowOldPassword(!showOldPassword)}
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                    aria-label={showNewPassword ? "Hide password" : "Show password"}
+                    aria-label={showOldPassword ? "Hide password" : "Show password"}
                   >
-                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {showOldPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
               </div>
 
-              <div>
-                <label htmlFor="settings-confirm-password" className="block text-xs font-medium text-dark-secondary mb-1.5">Confirm New Password</label>
-                <div className="relative">
-                  <input
-                    id="settings-confirm-password"
-                    type={showConfirmPassword ? "text" : "password"}
-                    required
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                    aria-label={showConfirmPassword ? "Hide password" : "Show password"}
-                  >
-                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="settings-new-password" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                    New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="settings-new-password"
+                      type={showNewPassword ? "text" : "password"}
+                      required
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Min. 8 characters"
+                      className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword(!showNewPassword)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      aria-label={showNewPassword ? "Hide password" : "Show password"}
+                    >
+                      {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="settings-confirm-password" className="block text-xs font-medium text-dark-secondary mb-1.5">
+                    Confirm New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="settings-confirm-password"
+                      type={showConfirmPassword ? "text" : "password"}
+                      required
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      className="w-full bg-dark-inset border border-dark-border rounded-xl pl-3.5 pr-11 py-2.5 text-xs text-dark-primary focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-dark-muted hover:text-dark-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      aria-label={showConfirmPassword ? "Hide password" : "Show password"}
+                    >
+                      {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="flex justify-end pt-2">
-              <button
-                type="submit"
-                disabled={passwordSaving}
-                className="px-5 py-2 bg-dark-inset hover:bg-dark-subtle border border-dark-border disabled:opacity-50 text-dark-primary text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-              >
-                {passwordSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                Change Password & Sign Out
-              </button>
-            </div>
-          </form>
+              <div className="flex justify-end pt-2">
+                <button
+                  type="submit"
+                  disabled={passwordSaving}
+                  className="px-5 py-2 bg-dark-inset hover:bg-dark-subtle border border-dark-border disabled:opacity-50 text-dark-primary text-xs font-semibold rounded-xl transition-colors flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
+                  {passwordSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Change Password &amp; Sign Out
+                </button>
+              </div>
+            </form>
+          )}
         </section>
 
         {/* Section 3: Danger Zone (Account Deletion) */}

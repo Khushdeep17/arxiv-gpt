@@ -10,7 +10,7 @@ import jwt
 from app.db.session import get_db
 from app.models.db_models import User
 from app.core.security import decode_access_token
-from app.core.redis import is_token_blacklisted
+from app.core.redis import is_token_blacklisted, is_user_session_revoked
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,14 @@ async def get_current_user(
     except (ValueError, TypeError):
         raise credentials_exception
 
+    # Check user-wide session invalidation (e.g. password reset / password change)
+    if await is_user_session_revoked(str(user_uuid), payload.get("iat_ns"), payload.get("iat")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been invalidated. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     user = db.scalar(select(User).where(User.id == user_uuid))
     if user is None:
         raise HTTPException(
@@ -86,6 +94,20 @@ async def get_current_user(
         )
 
     return user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    """
+    FastAPI dependency that restricts access to users with role='admin'.
+    Returns the authenticated admin User on success.
+    Raises HTTP 403 Forbidden for any authenticated non-admin user.
+    """
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required.",
+        )
+    return current_user
 
 
 async def get_optional_current_user(

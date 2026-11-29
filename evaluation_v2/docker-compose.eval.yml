@@ -1,0 +1,76 @@
+name: arxiv-eval
+
+services:
+  eval-db:
+    image: postgres:16-alpine
+    container_name: arxiv-eval-db
+    environment:
+      POSTGRES_DB: arxiv_gpt_eval
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: eval_pass
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d arxiv_gpt_eval"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  eval-redis:
+    image: redis:7-alpine
+    container_name: arxiv-eval-redis
+    ports:
+      - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  eval-backend-rl:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: arxiv-gpt:eval
+    container_name: arxiv-eval-backend-rl
+    ports:
+      - "127.0.0.1:8001:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg://postgres:eval_pass@eval-db:5432/arxiv_gpt_eval
+      - REDIS_URL=redis://eval-redis:6379/0
+      - GROQ_API_KEY=mock_eval_key
+      - JWT_SECRET_KEY=eval_jwt_secret_key_for_benchmark_32_chars_min
+      - ENABLE_RATE_LIMITER=true
+      - TRUSTED_PROXY_HOPS=1
+      - CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:8001
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      eval-db:
+        condition: service_healthy
+      eval-redis:
+        condition: service_healthy
+
+  eval-backend-load:
+    image: arxiv-gpt:eval
+    container_name: arxiv-eval-backend-load
+    ports:
+      - "127.0.0.1:8002:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg://postgres:eval_pass@eval-db:5432/arxiv_gpt_eval
+      - REDIS_URL=redis://eval-redis:6379/0
+      - GROQ_API_KEY=mock_eval_key
+      - JWT_SECRET_KEY=eval_jwt_secret_key_for_benchmark_32_chars_min
+      - ENABLE_RATE_LIMITER=false
+      - CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:8002
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      eval-backend-rl:
+        condition: service_healthy

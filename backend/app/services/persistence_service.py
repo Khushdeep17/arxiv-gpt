@@ -1,3 +1,4 @@
+import hashlib
 import re
 import uuid
 import logging
@@ -10,6 +11,14 @@ from app.core.config import settings
 from app.models.db_models import Paper, Summary, Search, SearchPaper, SavedPaper
 
 logger = logging.getLogger(__name__)
+
+
+def _truncate(val: Optional[str], max_len: int) -> Optional[str]:
+    """Trim whitespace and bound VARCHAR inputs cleanly to match DB column limits."""
+    if not isinstance(val, str):
+        return val
+    cleaned = val.strip()
+    return cleaned[:max_len] if len(cleaned) > max_len else cleaned
 
 
 def _format_utc_iso(dt: Optional[datetime]) -> str:
@@ -91,8 +100,9 @@ class PersistenceService:
         Finds an existing paper by arXiv ID or URL, or creates a new canonical record.
         Uses nested transaction savepoint to handle concurrent insertion collisions gracefully.
         """
-        url = paper_data.get("url", "").strip()
-        arxiv_id = paper_data.get("arxiv_id") or PersistenceService.extract_arxiv_id(url)
+        url = _truncate(paper_data.get("url", ""), 1024) or ""
+        raw_arxiv_id = paper_data.get("arxiv_id") or PersistenceService.extract_arxiv_id(url)
+        arxiv_id = _truncate(raw_arxiv_id, 64)
 
         paper = PersistenceService.find_paper(db, url=url, arxiv_id=arxiv_id)
 
@@ -101,13 +111,13 @@ class PersistenceService:
             if not paper.arxiv_id and arxiv_id:
                 paper.arxiv_id = arxiv_id
             if (not paper.title or paper.title == "Untitled") and paper_data.get("title"):
-                paper.title = str(paper_data["title"]).strip()[:512]
+                paper.title = _truncate(str(paper_data["title"]), 512) or "Untitled"
             if not paper.authors and paper_data.get("authors"):
                 paper.authors = paper_data["authors"]
             if not paper.published and paper_data.get("published"):
-                paper.published = paper_data["published"]
+                paper.published = _truncate(str(paper_data["published"]), 64)
             if not paper.category and paper_data.get("category"):
-                paper.category = paper_data["category"]
+                paper.category = _truncate(str(paper_data["category"]), 64)
             if not paper.abstract:
                 raw_abs = paper_data.get("abstract") or paper_data.get("summary")
                 if isinstance(raw_abs, str) and raw_abs.strip():
@@ -121,10 +131,10 @@ class PersistenceService:
 
         new_paper = Paper(
             arxiv_id=arxiv_id,
-            title=paper_data.get("title", "Untitled").strip(),
+            title=_truncate(str(paper_data.get("title") or "Untitled"), 512) or "Untitled",
             authors=paper_data.get("authors") or [],
-            published=paper_data.get("published"),
-            category=paper_data.get("category"),
+            published=_truncate(paper_data.get("published"), 64) if paper_data.get("published") else None,
+            category=_truncate(paper_data.get("category"), 64) if paper_data.get("category") else None,
             url=url,
             abstract=abstract_val,
         )
@@ -176,8 +186,8 @@ class PersistenceService:
         Persists a structured 6-field summary for a paper, scoped by model and prompt version.
         Uses nested savepoint to handle concurrent inserts safely.
         """
-        target_model = model_name or settings.SUMMARY_MODEL_NAME
-        target_version = prompt_version or settings.SUMMARY_PROMPT_VERSION
+        target_model = _truncate(model_name or settings.SUMMARY_MODEL_NAME, 128) or settings.SUMMARY_MODEL_NAME
+        target_version = _truncate(prompt_version or settings.SUMMARY_PROMPT_VERSION, 64) or settings.SUMMARY_PROMPT_VERSION
 
         existing = db.scalar(
             select(Summary).where(
@@ -244,10 +254,10 @@ class PersistenceService:
         try:
             search = Search(
                 user_id=user_id,
-                query=query.strip(),
-                optimized_query=optimized_query,
+                query=_truncate(query, 512) or "",
+                optimized_query=_truncate(optimized_query, 1024),
                 max_results=max_results,
-                pdf_filename=pdf_filename,
+                pdf_filename=_truncate(pdf_filename, 255),
                 synthesis=synthesis,
             )
             db.add(search)
@@ -432,7 +442,7 @@ class PersistenceService:
             return None
 
         if title is not None:
-            clean_title = title.strip()
+            clean_title = _truncate(title, 512)
             search.title = clean_title if clean_title else None
         if is_pinned is not None:
             search.is_pinned = is_pinned
@@ -466,16 +476,17 @@ class PersistenceService:
         Updates synthesis and optionally regenerated pdf_filename for an existing search.
         Enforces user ownership if user_id is provided.
         """
-        stmt = select(Search).where(Search.id == search_id)
-        if user_id is not None:
-            stmt = stmt.where(Search.user_id == user_id)
+        stmt = select(Search).where(
+            Search.id == search_id,
+            Search.user_id == user_id if user_id is not None else Search.user_id.is_(None),
+        )
         search = db.scalar(stmt)
         if not search:
             return None
 
         search.synthesis = synthesis
         if pdf_filename:
-            search.pdf_filename = pdf_filename
+            search.pdf_filename = _truncate(pdf_filename, 255)
 
         try:
             db.commit()
@@ -497,14 +508,15 @@ class PersistenceService:
         Updates the pdf_filename for an existing search session.
         Enforces user ownership if user_id is provided.
         """
-        stmt = select(Search).where(Search.id == search_id)
-        if user_id is not None:
-            stmt = stmt.where(Search.user_id == user_id)
+        stmt = select(Search).where(
+            Search.id == search_id,
+            Search.user_id == user_id if user_id is not None else Search.user_id.is_(None),
+        )
         search = db.scalar(stmt)
         if not search:
             return None
 
-        search.pdf_filename = pdf_filename
+        search.pdf_filename = _truncate(pdf_filename, 255)
         try:
             db.commit()
             db.refresh(search)
@@ -515,27 +527,188 @@ class PersistenceService:
             raise
 
     @staticmethod
+    def build_deep_dive_cache_key(url_or_id: str) -> str:
+        """Builds the deterministic Redis key used by full-PDF deep-dive caching."""
+        canonical_id = PersistenceService.extract_arxiv_id(url_or_id) or url_or_id.strip()
+        full_prompt_version = f"{settings.SUMMARY_PROMPT_VERSION}-full"
+        digest = hashlib.sha256(
+            f"{canonical_id}:{settings.SUMMARY_MODEL_NAME}:{full_prompt_version}".encode("utf-8")
+        ).hexdigest()[:16]
+        return f"cache:deep_dive:{digest}"
+
+    @staticmethod
+    def cleanup_orphaned_papers(
+        db: Session,
+        candidate_paper_ids: List[uuid.UUID],
+    ) -> List[Dict[str, Optional[str]]]:
+        """
+        Deletes canonical Paper rows (and cascades to all associated Summary rows)
+        that are no longer referenced by any SearchPaper or SavedPaper.
+        Returns metadata for each deleted paper so callers can purge Redis caches.
+        """
+        unique_ids = list(dict.fromkeys(pid for pid in candidate_paper_ids if pid is not None))
+        if not unique_ids:
+            return []
+
+        still_in_searches = set(
+            db.scalars(
+                select(SearchPaper.paper_id).where(SearchPaper.paper_id.in_(unique_ids))
+            ).all()
+        )
+        still_saved = set(
+            db.scalars(
+                select(SavedPaper.paper_id).where(SavedPaper.paper_id.in_(unique_ids))
+            ).all()
+        )
+        orphan_ids = [
+            pid for pid in unique_ids
+            if pid not in still_in_searches and pid not in still_saved
+        ]
+        if not orphan_ids:
+            return []
+
+        orphaned_papers = db.scalars(
+            select(Paper)
+            .options(selectinload(Paper.summaries))
+            .where(Paper.id.in_(orphan_ids))
+        ).all()
+
+        deleted_meta: List[Dict[str, Optional[str]]] = []
+        for paper in orphaned_papers:
+            deleted_meta.append({"url": paper.url, "arxiv_id": paper.arxiv_id})
+            # ORM delete triggers Paper.summaries cascade even when SQLite FK pragma is off
+            db.delete(paper)
+
+        db.flush()
+        return deleted_meta
+
+    @staticmethod
+    def get_referenced_pdfs(db: Session, pdf_filenames: List[Optional[str]]) -> set[str]:
+        """Batch-check which filenames from candidate list are still referenced by any Search."""
+        names = list(dict.fromkeys(name for name in pdf_filenames if name))
+        if not names:
+            return set()
+        return set(
+            db.scalars(
+                select(Search.pdf_filename)
+                .where(Search.pdf_filename.in_(names))
+                .distinct()
+            ).all()
+        )
+
+    @staticmethod
+    def is_pdf_referenced(db: Session, pdf_filename: Optional[str]) -> bool:
+        """Returns True if any remaining Search record references pdf_filename."""
+        if not pdf_filename:
+            return False
+        return (
+            db.scalar(
+                select(Search.id).where(Search.pdf_filename == pdf_filename).limit(1)
+            )
+            is not None
+        )
+
+    @staticmethod
+    def delete_search_and_collect_cleanup(
+        db: Session,
+        search_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Permanently deletes a user's search session, its associations, synthesis,
+        and any Paper + Summary rows no longer referenced by other searches or SavedPapers.
+        """
+        search = db.scalar(
+            select(Search)
+            .options(selectinload(Search.search_papers))
+            .where(Search.id == search_id, Search.user_id == user_id)
+        )
+        if not search:
+            return None
+
+        candidate_paper_ids = [sp.paper_id for sp in search.search_papers]
+        pdf_filename = search.pdf_filename
+
+        try:
+            db.delete(search)
+            db.flush()
+
+            deleted_papers = PersistenceService.cleanup_orphaned_papers(db, candidate_paper_ids)
+            orphaned_pdf = (
+                pdf_filename
+                if (pdf_filename and not PersistenceService.is_pdf_referenced(db, pdf_filename))
+                else None
+            )
+
+            db.commit()
+            logger.info(
+                "Permanently deleted search session %s for user %s (removed %d orphaned papers/summaries)",
+                search_id,
+                user_id,
+                len(deleted_papers),
+            )
+            return {
+                "deleted_papers": deleted_papers,
+                "orphaned_pdf": orphaned_pdf,
+            }
+        except Exception as exc:
+            db.rollback()
+            logger.error(f"Failed to delete search session {search_id}: {exc}")
+            raise
+
+    @staticmethod
     def delete_search(
         db: Session,
         search_id: uuid.UUID,
         user_id: uuid.UUID,
     ) -> bool:
         """
-        Permanently deletes a search session and cascades to related associations.
-        Enforces user ownership to prevent unauthorized deletion.
+        Permanently deletes a search session, cascades to related associations,
+        and prunes orphaned papers and summaries.
         """
-        search = db.scalar(select(Search).where(Search.id == search_id, Search.user_id == user_id))
-        if not search:
-            return False
+        return PersistenceService.delete_search_and_collect_cleanup(
+            db=db,
+            search_id=search_id,
+            user_id=user_id,
+        ) is not None
+
+    @staticmethod
+    def delete_user_with_cleanup(
+        db: Session,
+        user: Any,
+    ) -> Dict[str, Any]:
+        """
+        Deletes a user account (cascading searches & saved papers) and cleans up
+        all resulting orphaned papers, summaries, and unreferenced PDFs.
+        """
+        user_searches = db.scalars(
+            select(Search)
+            .options(selectinload(Search.search_papers))
+            .where(Search.user_id == user.id)
+        ).all()
+        user_saved = db.scalars(
+            select(SavedPaper).where(SavedPaper.user_id == user.id)
+        ).all()
+
+        candidate_paper_ids = [
+            sp.paper_id for s in user_searches for sp in s.search_papers
+        ] + [sp.paper_id for sp in user_saved]
+        candidate_pdfs = list(dict.fromkeys(s.pdf_filename for s in user_searches if s.pdf_filename))
 
         try:
-            db.delete(search)
+            db.delete(user)
+            db.flush()
+
+            deleted_papers = PersistenceService.cleanup_orphaned_papers(db, candidate_paper_ids)
+            referenced_pdfs = PersistenceService.get_referenced_pdfs(db, candidate_pdfs)
+            orphaned_pdfs = [pdf for pdf in candidate_pdfs if pdf not in referenced_pdfs]
             db.commit()
-            logger.info(f"Permanently deleted search session {search_id} for user {user_id}")
-            return True
-        except Exception as exc:
+            return {
+                "deleted_papers": deleted_papers,
+                "orphaned_pdfs": orphaned_pdfs,
+            }
+        except Exception:
             db.rollback()
-            logger.error(f"Failed to delete search session {search_id}: {exc}")
             raise
 
     # ---------------------------------------------------------------------------
@@ -555,20 +728,6 @@ class PersistenceService:
         Returns {"is_saved": bool, "paper_id": str, "url": str}
         """
         paper = PersistenceService.get_or_create_paper(db, paper_dict)
-        summary_obj = paper_dict.get("summary")
-        if isinstance(summary_obj, dict):
-            prompt_ver = (
-                f"{settings.SUMMARY_PROMPT_VERSION}-full"
-                if paper_dict.get("analysis_source") == "full_pdf"
-                else settings.SUMMARY_PROMPT_VERSION
-            )
-            PersistenceService.save_summary(
-                db=db,
-                paper_id=paper.id,
-                summary_data=summary_obj,
-                model_name=settings.SUMMARY_MODEL_NAME,
-                prompt_version=prompt_ver,
-            )
 
         existing = db.scalar(
             select(SavedPaper).where(
@@ -577,10 +736,13 @@ class PersistenceService:
             )
         )
 
+        paper_id_str = str(paper.id)
+        paper_url = paper.url
+
         if existing:
             db.delete(existing)
             db.commit()
-            return {"is_saved": False, "paper_id": str(paper.id), "url": paper.url}
+            return {"is_saved": False, "paper_id": paper_id_str, "url": paper_url}
 
         from sqlalchemy.exc import IntegrityError
         saved = SavedPaper(
@@ -594,9 +756,9 @@ class PersistenceService:
                 db.flush()
             db.commit()
         except IntegrityError:
-            # Handle concurrent duplicate bookmark click idempotently without raising 500
+            # Savepoint rolled back duplicate bookmark; clean up outer transaction safely
             db.rollback()
-        return {"is_saved": True, "paper_id": str(paper.id), "url": paper.url}
+        return {"is_saved": True, "paper_id": paper_id_str, "url": paper_url}
 
     @staticmethod
     def remove_saved_paper(

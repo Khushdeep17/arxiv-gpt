@@ -393,3 +393,64 @@ class TestPdfExtractorAndDeepMode(unittest.TestCase):
 
         formatted_plain = PDFService._format_rich_text("HotpotQA Performance: 0.453 F1.")
         self.assertEqual(formatted_plain, "<b>HotpotQA Performance:</b> 0.453 F1.")
+
+    def test_ssrf_non_arxiv_urls_and_redirects_blocked(self):
+        from unittest.mock import MagicMock
+
+        for bad_url in (
+            "http://127.0.0.1:8000/secret.pdf",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://evil.example/pdf/1706.03762",
+            "https://user@arxiv.org/pdf/1706.03762",
+        ):
+            self.assertIsNone(_normalize_arxiv_pdf_url(bad_url), f"Should reject {bad_url}")
+
+        # Redirects away from arXiv domain must be blocked
+        redirect_resp = MagicMock()
+        redirect_resp.status_code = 302
+        redirect_resp.headers = {"location": "http://169.254.169.254/latest/meta-data/"}
+
+        class _FakeStreamCtx:
+            async def __aenter__(self):
+                return redirect_resp
+
+            async def __aexit__(self, *args):
+                return False
+
+        fake_client = MagicMock()
+        fake_client.stream.return_value = _FakeStreamCtx()
+
+        class _FakeClientCtx:
+            async def __aenter__(self):
+                return fake_client
+
+            async def __aexit__(self, *args):
+                return False
+
+        with patch("app.services.pdf_extractor_service.httpx.AsyncClient", return_value=_FakeClientCtx()):
+            res = _run(fetch_and_extract_pdf_text("https://arxiv.org/pdf/1706.03762"))
+            self.assertIsNone(res)
+
+    def test_pdf_service_sanitizes_and_escapes_link_urls(self):
+        from app.services.pdf_service import PDFService
+        import tempfile
+
+        self.assertEqual(PDFService._sanitize_pdf_href("javascript:alert(1)"), "#")
+        self.assertEqual(
+            PDFService._sanitize_pdf_href("https://arxiv.org/abs/1706.03762?a=1&b='x'"),
+            "https://arxiv.org/abs/1706.03762?a=1&amp;b=&apos;x&apos;",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fname = PDFService.generate(
+                papers=[{
+                    "title": "URL Escaping Paper",
+                    "authors": ["Alice"],
+                    "published": "2026-01-01",
+                    "category": "cs.AI",
+                    "url": "https://arxiv.org/abs/1706.03762?x=1&y='test'",
+                    "summary": {"tldr": "Safe link build."},
+                }],
+                query="xml safety",
+                output_dir=tmpdir,
+            )
+            self.assertIsNotNone(fname)

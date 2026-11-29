@@ -530,7 +530,7 @@ class ResearchGraph:
 
         # Step 5: Export & Persistence
         if on_stage:
-            await on_stage("PERSISTING", 95, "Storing paper summaries & caching query results...")
+            await on_stage("PERSISTING", 95, "Saving paper summaries & generating report...")
         state = cls.persist_and_export_node(state, db)
 
         return state

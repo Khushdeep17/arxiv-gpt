@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Settings,
   Bookmark,
+  ShieldCheck,
 } from "lucide-react";
 
 import SearchBar from "../components/SearchBar";
@@ -16,6 +17,7 @@ import SynthesisCard from "../components/SynthesisCard";
 import HistorySidebar from "../components/HistorySidebar";
 import ResearchProgressStepper from "../components/ResearchProgressStepper";
 import SavedPapersModal from "../components/SavedPapersModal";
+import AdminDashboardModal from "../components/AdminDashboardModal";
 import ResearchActionsBar, {
   RateLimitBanner,
   ErrorAlertBanner,
@@ -71,18 +73,24 @@ export default function WorkspacePage() {
     onError: setError,
   });
 
-  // Saved Papers Drawer State
+  // Saved Papers & Admin Dashboard Modal State
   const [savedPapersOpen, setSavedPapersOpen] = useState(false);
   const [savedPapersLoading, setSavedPapersLoading] = useState(false);
   const [savedPapers, setSavedPapers] = useState([]);
   const [savedPaperUrls, setSavedPaperUrls] = useState([]);
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
 
   // Mobile drawer state & user menu state
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
   const userMenuRef = useRef(null);
   const activeStreamCleanupRef = useRef(null);
   const completionTimeoutRef = useRef(null);
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [user?.avatar_url]);
 
   const clearActiveStream = useCallback(() => {
     if (activeStreamCleanupRef.current) {
@@ -244,11 +252,15 @@ export default function WorkspacePage() {
     setHistory((prev) => prev.filter((item) => item.id !== targetSearchId));
 
     if (searchId === targetSearchId) {
+      clearActiveStream();
+      setQuery("");
       setPapers([]);
       setPdfFilename(null);
       setSynthesis(null);
       setOptimizedQuery(null);
       setSearchId(null);
+      setIsSynthesisRequested(false);
+      setError("");
     }
 
     if (isAuthenticated) {
@@ -256,6 +268,7 @@ export default function WorkspacePage() {
         await deleteHistoryItem(targetSearchId);
       } catch (err) {
         console.error("Failed to delete history item:", err);
+        setError(formatApiError(err, "Failed to delete search history."));
         loadServerHistory();
       }
     }
@@ -626,6 +639,18 @@ export default function WorkspacePage() {
             Home
           </Link>
 
+          {isAuthenticated && user?.role === "admin" && (
+            <button
+              type="button"
+              onClick={() => setAdminModalOpen(true)}
+              className="flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 px-2.5 py-1.5 rounded-xl border border-amber-500/30 bg-amber-950/30 hover:bg-amber-900/40 transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 cursor-pointer"
+              title="Open Admin System Dashboard"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+              <span>Admin</span>
+            </button>
+          )}
+
           {isAuthenticated && (
             <button
               type="button"
@@ -658,9 +683,18 @@ export default function WorkspacePage() {
                 aria-expanded={userMenuOpen}
                 aria-haspopup="menu"
               >
-                <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center text-[11px] font-bold">
-                  {userInitials}
-                </span>
+                {user?.avatar_url && !avatarLoadFailed ? (
+                  <img
+                    src={user.avatar_url}
+                    alt={displayName}
+                    onError={() => setAvatarLoadFailed(true)}
+                    className="w-6 h-6 rounded-lg object-cover border border-dark-border shrink-0"
+                  />
+                ) : (
+                  <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center text-[11px] font-bold shrink-0">
+                    {userInitials}
+                  </span>
+                )}
                 <span className="max-w-[120px] truncate hidden sm:inline text-dark-primary">
                   {displayName}
                 </span>
@@ -676,14 +710,50 @@ export default function WorkspacePage() {
                   role="menu"
                   className="absolute right-0 mt-2 w-56 rounded-2xl bg-dark-card border border-dark-border shadow-2xl py-1.5 z-40 text-xs animate-fadeIn"
                 >
-                  <div className="px-4 py-3 border-b border-dark-border-subtle">
-                    <p className="font-semibold text-dark-primary truncate">
-                      {user?.full_name || "Signed in"}
-                    </p>
-                    <p className="text-dark-muted truncate text-[11px] mt-0.5">
-                      {user?.email}
-                    </p>
+                  <div className="px-4 py-3 border-b border-dark-border-subtle flex items-center gap-2.5">
+                    {user?.avatar_url && !avatarLoadFailed ? (
+                      <img
+                        src={user.avatar_url}
+                        alt={displayName}
+                        onError={() => setAvatarLoadFailed(true)}
+                        className="w-8 h-8 rounded-lg object-cover border border-dark-border shrink-0"
+                      />
+                    ) : (
+                      <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center text-xs font-bold shrink-0">
+                        {userInitials}
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-semibold text-dark-primary truncate">
+                          {user?.full_name || "Signed in"}
+                        </p>
+                        {user?.role === "admin" && (
+                          <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
+                            Admin
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-dark-muted truncate text-[11px] mt-0.5">
+                        {user?.email}
+                      </p>
+                    </div>
                   </div>
+
+                  {user?.role === "admin" && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setAdminModalOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-4 py-2.5 text-amber-300 hover:bg-dark-card-hover hover:text-amber-200 transition-colors font-medium text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-500 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-amber-400" />
+                      <span>Admin Dashboard</span>
+                    </button>
+                  )}
 
                   <Link
                     to="/settings"
@@ -905,6 +975,12 @@ export default function WorkspacePage() {
         loading={savedPapersLoading}
         onRemovePaper={handleRemoveSavedPaper}
         onSwitchVersion={handleSwitchPaperVersion}
+      />
+
+      {/* Admin System Stats Modal (RBAC role === 'admin') */}
+      <AdminDashboardModal
+        isOpen={adminModalOpen}
+        onClose={() => setAdminModalOpen(false)}
       />
     </div>
   );

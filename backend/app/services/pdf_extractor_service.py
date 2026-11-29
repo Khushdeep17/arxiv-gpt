@@ -11,12 +11,15 @@ import io
 import logging
 import re
 from typing import Optional
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from pypdf import PdfReader
 
 logger = logging.getLogger(__name__)
 
+_ALLOWED_ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}
+_MAX_REDIRECT_HOPS = 3
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _MAX_PDF_BYTES = 20 * 1024 * 1024  # 20 MB ceiling per single-paper deep dive
 _MAX_EXTRACTED_PAGES = 24
@@ -55,17 +58,24 @@ def slice_balanced_text(text: str, max_chars: int = _MAX_EXTRACTED_CHARS) -> str
 
 
 def _normalize_arxiv_pdf_url(url: str) -> Optional[str]:
-    """Converts arXiv abs/pdf URLs into a direct HTTPS PDF URL."""
+    """Validate an arXiv abs/pdf URL against trusted hosts and return a canonical HTTPS PDF URL."""
     if not url or not isinstance(url, str):
         return None
     clean = url.strip()
-    if not clean.startswith(("http://", "https://")):
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https"):
         return None
-    if "/abs/" in clean:
-        clean = clean.replace("/abs/", "/pdf/", 1)
-    if clean.startswith("http://") and "arxiv.org" in clean.lower():
-        clean = clean.replace("http://", "https://", 1)
-    return clean
+    if parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_ARXIV_HOSTS:
+        return None
+
+    path = parsed.path or "/"
+    if "/abs/" in path:
+        path = path.replace("/abs/", "/pdf/", 1)
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    return parsed._replace(scheme="https", netloc=netloc, path=path).geturl()
 
 
 def _clean_extracted_text(text: str) -> str:
@@ -169,38 +179,55 @@ async def fetch_and_extract_pdf_text(
         return None
 
     try:
+        pdf_bytes: Optional[bytes] = None
+        current_url = target_url
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds),
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": "arXiv-GPT/1.0 (Academic Research Assistant)"},
         ) as client:
-            async with client.stream("GET", target_url) as response:
-                if response.status_code != 200:
-                    logger.warning("PDF fetch HTTP %s for %s", response.status_code, target_url)
-                    return None
+            for _ in range(_MAX_REDIRECT_HOPS + 1):
+                async with client.stream("GET", current_url) as response:
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        next_url = _normalize_arxiv_pdf_url(urljoin(current_url, location or ""))
+                        if not next_url:
+                            logger.warning("Blocked unsafe PDF redirect target from %s", current_url)
+                            return None
+                        current_url = next_url
+                        continue
 
-                content_length = response.headers.get("content-length")
-                if content_length and content_length.isdigit() and int(content_length) > max_bytes:
-                    logger.warning("PDF exceeds size cap (%s bytes) for %s", content_length, target_url)
-                    return None
-
-                buf = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=65536):
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        logger.warning("PDF stream exceeded %d bytes for %s", max_bytes, target_url)
+                    if response.status_code != 200:
+                        logger.warning("PDF fetch HTTP %s for %s", response.status_code, current_url)
                         return None
 
-        pdf_bytes = bytes(buf)
+                    content_length = response.headers.get("content-length")
+                    if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                        logger.warning("PDF exceeds size cap (%s bytes) for %s", content_length, current_url)
+                        return None
+
+                    buf = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            logger.warning("PDF stream exceeded %d bytes for %s", max_bytes, current_url)
+                            return None
+                    pdf_bytes = bytes(buf)
+                    break
+
+        if pdf_bytes is None:
+            logger.warning("Exceeded max redirect hops fetching %s", target_url)
+            return None
+
         if b"%PDF" not in pdf_bytes[:1024]:
-            logger.warning("Non-PDF payload returned from %s", target_url)
+            logger.warning("Non-PDF payload returned from %s", current_url)
             return None
 
         extracted = await asyncio.to_thread(
             extract_text_from_pdf_bytes, pdf_bytes, max_pages, max_chars
         )
         if extracted:
-            logger.info("Extracted %d chars from full PDF: %s", len(extracted), target_url)
+            logger.info("Extracted %d chars from full PDF: %s", len(extracted), current_url)
         return extracted
     except Exception as exc:
         logger.warning("Full PDF fetch/extract skipped for %s: %s", target_url, exc)

@@ -11,6 +11,8 @@ import {
   registerUser,
   fetchCurrentUser,
   logoutUser,
+  googleAuth,
+  fetchAuthConfig,
 } from "../services/api";
 
 // ----------------------------------------------------------------
@@ -24,33 +26,66 @@ export function AuthProvider({ children }) {
   const [token, setToken] = useState(null);
   // loading=true while we validate an existing stored token on mount
   const [loading, setLoading] = useState(true);
+  const [googleClientId, setGoogleClientId] = useState(
+    process.env.REACT_APP_GOOGLE_CLIENT_ID || null
+  );
+  const [googleRedirectUri, setGoogleRedirectUri] = useState(
+    typeof window !== "undefined"
+      ? `${window.location.origin}/auth/google/callback`
+      : "http://localhost:3000/auth/google/callback"
+  );
 
   // ---------------------------------------------------------------
-  // On mount: if a stored token exists, validate it via GET /auth/me.
-  // On failure (expired / invalid), clear credentials silently.
+  // On mount: validate stored JWT + discover public OAuth config.
   // ---------------------------------------------------------------
   useEffect(() => {
+    let active = true;
+
+    if (typeof fetchAuthConfig === "function") {
+      Promise.resolve(fetchAuthConfig())
+        .then((res) => {
+          if (!active || !res?.data) return;
+          if (res.data.google_client_id) {
+            setGoogleClientId(res.data.google_client_id);
+          }
+          if (res.data.google_redirect_uri) {
+            setGoogleRedirectUri(res.data.google_redirect_uri);
+          }
+        })
+        .catch(() => {
+          // Optional config endpoint; ignore silently
+        });
+    }
+
     const stored = tokenStorage.get();
     if (!stored) {
       setLoading(false);
-      return;
+      return () => {
+        active = false;
+      };
     }
 
     setToken(stored);
 
     fetchCurrentUser()
       .then((res) => {
-        setUser(res.data);
+        if (active) setUser(res.data);
       })
       .catch(() => {
         // Token invalid or expired — clear everything
         tokenStorage.clear();
-        setToken(null);
-        setUser(null);
+        if (active) {
+          setToken(null);
+          setUser(null);
+        }
       })
       .finally(() => {
-        setLoading(false);
+        if (active) setLoading(false);
       });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Sync React auth state whenever Axios interceptor clears an expired/invalid token
@@ -65,8 +100,6 @@ export function AuthProvider({ children }) {
 
   // ---------------------------------------------------------------
   // login — calls POST /auth/login, persists token, hydrates user.
-  // Returns { user } on success.
-  // Throws the original Axios error so callers can extract detail.
   // ---------------------------------------------------------------
   const login = useCallback(async (email, password) => {
     const res = await loginUser(email, password);
@@ -78,8 +111,19 @@ export function AuthProvider({ children }) {
   }, []);
 
   // ---------------------------------------------------------------
+  // loginWithGoogle — sends ID token or auth code to POST /auth/google.
+  // ---------------------------------------------------------------
+  const loginWithGoogle = useCallback(async (credentialOrPayload) => {
+    const res = await googleAuth(credentialOrPayload);
+    const { access_token, user: userData } = res.data;
+    tokenStorage.set(access_token);
+    setToken(access_token);
+    setUser(userData);
+    return { user: userData };
+  }, []);
+
+  // ---------------------------------------------------------------
   // register — calls POST /auth/register, persists token, hydrates user.
-  // Returns { user } on success.
   // ---------------------------------------------------------------
   const register = useCallback(async (email, password, fullName) => {
     const res = await registerUser(email, password, fullName);
@@ -92,8 +136,6 @@ export function AuthProvider({ children }) {
 
   // ---------------------------------------------------------------
   // logout — clears token, user, and resets auth state.
-  // Callers are responsible for clearing any private UI data
-  // (e.g. history) after calling this.
   // ---------------------------------------------------------------
   const logout = useCallback(async () => {
     try {
@@ -112,13 +154,18 @@ export function AuthProvider({ children }) {
   }, []);
 
   const isAuthenticated = Boolean(user && token);
+  const isAdmin = user?.role === "admin";
 
   const value = {
     user,
     token,
     isAuthenticated,
+    isAdmin,
     loading,
+    googleClientId,
+    googleRedirectUri,
     login,
+    loginWithGoogle,
     register,
     logout,
     updateUserData,
@@ -137,4 +184,3 @@ export function useAuth() {
   }
   return ctx;
 }
-

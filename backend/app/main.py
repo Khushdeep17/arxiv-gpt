@@ -1,5 +1,4 @@
 from contextlib import asynccontextmanager
-import hashlib
 import logging
 from pathlib import Path
 import time
@@ -12,9 +11,10 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.auth import router as auth_router
 from app.api.routes import router
-from app.core.config import settings
+from app.api.admin import router as admin_router
+from app.core.config import settings, DEFAULT_LOCAL_CORS_ORIGINS
 from app.core.logging import setup_logging
-from app.core.rate_limit import get_client_ip, is_rate_limit_exempt
+from app.core.rate_limit import is_rate_limit_exempt, resolve_rate_limit_subject
 from app.core.redis import check_rate_limit, close_redis
 from app.db.session import engine
 
@@ -36,6 +36,7 @@ HTML_CACHE_HEADERS = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application startup and clean resource teardown."""
+    settings.get_jwt_secret_key()
     logger.info("arXiv-GPT API starting up (environment=%s)", "render" if settings.RENDER else "local")
     yield
     logger.info("arXiv-GPT API shutting down; disposing database and redis pools")
@@ -65,15 +66,12 @@ async def rate_limiting_middleware(request: Request, call_next):
     if is_rate_limit_exempt(request) or request.method == "OPTIONS" or path in ("/health", "/favicon.ico") or path.startswith("/static"):
         return await call_next(request)
 
-    auth_header = request.headers.get("Authorization")
-    if auth_header and auth_header.startswith("Bearer "):
-        raw_token = auth_header.split("Bearer ", 1)[1].strip()
-        token_hash = hashlib.sha256(raw_token.encode()).hexdigest()[:16]
-        identifier = f"user:{token_hash}"
+    is_authenticated, subject_id = resolve_rate_limit_subject(request)
+    if is_authenticated:
+        identifier = f"user:{subject_id}"
         limit = settings.RATE_LIMIT_AUTH_PER_MINUTE
     else:
-        client_ip = get_client_ip(request)
-        identifier = f"ip:{client_ip}"
+        identifier = f"ip:{subject_id}"
         limit = settings.RATE_LIMIT_ANON_PER_MINUTE
 
     allowed, remaining, retry_after = await check_rate_limit(identifier, limit=limit, window_seconds=60)
@@ -109,9 +107,15 @@ async def add_request_observability(request: Request, call_next):
 
 
 # Registered last -> outermost middleware so 429/500 responses receive CORS headers
+_effective_cors_origins = list(settings.CORS_ORIGINS)
+if not settings.RENDER:
+    for _local_origin in DEFAULT_LOCAL_CORS_ORIGINS:
+        if _local_origin not in _effective_cors_origins:
+            _effective_cors_origins.append(_local_origin)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
+    allow_origins=_effective_cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
@@ -138,6 +142,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 # API routers registered before static/SPA catch-all
 app.include_router(auth_router)
 app.include_router(router)
+app.include_router(admin_router)
 
 
 # Mount compiled React static assets when present (Docker production or local build)
@@ -180,6 +185,10 @@ def serve_spa_catchall(full_path: str):
     Fallback router for Single-Page Application (SPA) client-side HTML5 history routing.
     Preserves direct deep-links (e.g. /login, /register, /settings) upon page refresh.
     """
+    # Serve SPA entry for client-side OAuth callback before blocking backend /auth/* routes
+    if full_path == "auth/google/callback":
+        return _serve_index_or_api_status()
+
     # Prevent intercepting API or docs routes
     if (
         full_path.startswith("auth/")

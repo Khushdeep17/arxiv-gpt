@@ -39,7 +39,28 @@ describe("LoginPage Component", () => {
     expect(screen.getByLabelText(/email address/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/^password/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^sign in$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /continue with google/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /forgot password\?/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /create an account/i })).toHaveAttribute("href", "/register");
+  });
+
+  test("switches to forgot password form when Forgot password? is clicked", () => {
+    render(
+      <MemoryRouter>
+        <LoginPage />
+      </MemoryRouter>
+    );
+
+    fireEvent.change(screen.getByLabelText(/email address/i), {
+      target: { value: "researcher@example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /forgot password\?/i }));
+    expect(screen.getByRole("heading", { name: /reset your password/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/email address/i)).toHaveValue("researcher@example.com");
+    expect(screen.getByRole("button", { name: /send reset link/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /back to sign in/i }));
+    expect(screen.getByRole("heading", { name: /welcome back/i })).toBeInTheDocument();
   });
 
   test("toggles password visibility", () => {
