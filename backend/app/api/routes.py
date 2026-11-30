@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _effective_max_results(request: SearchRequest, current_user: Optional[User]) -> int:
+    """Clamps unauthenticated guest searches to 10 papers across sync and async routes."""
+    return request.max_results if current_user is not None else min(request.max_results, 10)
+
+
 # ---------------------------------------------------------------------------
 # SDE Milestone 2: Asynchronous Job Decoupling & Server-Sent Events (SSE)
 # ---------------------------------------------------------------------------
@@ -67,9 +72,7 @@ async def submit_research_job(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Query too short (minimum 3 characters)")
 
     user_id = current_user.id if current_user else None
-    effective_max_results = (
-        request.max_results if current_user is not None else min(request.max_results, 10)
-    )
+    effective_max_results = _effective_max_results(request, current_user)
 
     job = JobService.submit_job(
         query=request.query,
@@ -133,11 +136,12 @@ async def search(
         raise HTTPException(400, "Query too short")
 
     user_id = current_user.id if current_user else None
+    effective_max_results = _effective_max_results(request, current_user)
 
     # Fully async state graph execution
     payload, pdf = await ResearchAgent.run_async(
         request.query,
-        request.max_results,
+        effective_max_results,
         request.generate_pdf,
         generate_synthesis=request.generate_synthesis,
         db=db,

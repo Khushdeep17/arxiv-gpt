@@ -1,2 +1,0 @@
-query,tier,batch_size,plan_s,fetch_s,seq_summarize_s,par_summarize_s,seq_e2e_s,par_e2e_s,summarize_speedup,e2e_speedup,e2e_latency_reduction_pct,seq_non_fallback,par_non_fallback
-Parameter-Efficient Fine-Tuning with LoRA,A_LLM,3,0.663,0.197,6.4,10.354,7.26,11.214,0.62,0.65,-54.5,3/3,3/3

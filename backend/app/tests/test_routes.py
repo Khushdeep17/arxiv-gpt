@@ -767,6 +767,27 @@ class TestRoutes(unittest.TestCase):
             auth_job_id = auth_res.json()["job_id"]
             self.assertEqual(JobService._jobs[auth_job_id]["max_results"], 25)
 
+        # 3b. Legacy synchronous /search also clamps guest max_results to 10 while preserving authenticated 25
+        with patch(
+            "app.api.routes.ResearchAgent.run_async",
+            new_callable=AsyncMock,
+            return_value=({"papers": [], "query": "transformers scaling", "synthesis": None}, None),
+        ) as mock_run_async:
+            guest_sync = self.client.post(
+                "/search",
+                json={"query": "transformers scaling", "max_results": 50},
+            )
+            self.assertEqual(guest_sync.status_code, 200)
+            self.assertEqual(mock_run_async.call_args.args[1], 10)
+
+            auth_sync = self.client.post(
+                "/search",
+                json={"query": "transformers scaling", "max_results": 25},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            self.assertEqual(auth_sync.status_code, 200)
+            self.assertEqual(mock_run_async.call_args.args[1], 25)
+
         # 4. authors allows up to 500 items on DeepDiveRequest & SavedPaperToggleRequest, rejects 501
         ok_authors = [f"Author {i}" for i in range(500)]
         DeepDiveRequest(title="Large Collab", url="https://arxiv.org/abs/2601.00001", authors=ok_authors)

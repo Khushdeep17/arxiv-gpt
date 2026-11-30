@@ -1,5 +1,0 @@
-arxiv_id,title,pdf_pages,raw_pdf_chars,raw_pdf_words,sliced_chars,sliced_words,pdf_budget_reduction_pct,pdf_to_summary_compression_x,pdf_extract_s,abs_llm_s,full_llm_s,abs_non_fallback,full_non_fallback,abs_words,full_words,detail_gain_x,abs_bullets,full_bullets,full_checked_numbers,full_grounded_numbers,full_grounding_rate,ungrounded_samples
-1706.03762,Attention Is All You Need,15,39625,6123,13488,2053,66.0,8.96,2.753,1.953,4.112,True,True,197,683,3.47,9,19,13,13,1.0,
-2106.09685,LoRA: Low-Rank Adaptation of Large Language Models,26,82521,13347,13488,2165,83.7,18.38,12.403,1.775,4.311,True,True,216,726,3.36,11,19,32,32,1.0,
-2312.00752,Mamba: Linear-Time Sequence Modeling with Selective State Spaces,36,156658,20919,13489,1707,91.4,28.27,4.016,1.847,4.611,True,True,200,740,3.7,9,19,7,7,1.0,
-2308.04079,3D Gaussian Splatting for Real-Time Radiance Field Rendering,14,78480,11902,13488,2040,82.8,14.86,12.825,1.778,4.715,True,True,174,801,4.6,9,19,27,26,0.963,0.8

@@ -4,24 +4,24 @@ import { Trend, Rate } from 'k6/metrics';
 
 const BASE_URL = __ENV.TARGET_URL || 'http://eval-backend-load:8000';
 const AUTH_TOKEN = __ENV.AUTH_TOKEN || '';
-const CACHED_PAPER_URL = __ENV.CACHED_PAPER_URL || 'https://arxiv.org/pdf/1706.03762';
+const CACHED_PAPER_URL = __ENV.CACHED_PAPER_URL || 'https://arxiv.org/pdf/2106.09685';
 
 const healthTrend = new Trend('health_duration_ms', true);
-const historyTrend = new Trend('history_pg_duration_ms', true);
-const savedTrend = new Trend('saved_papers_pg_duration_ms', true);
+const historyTrend = new Trend('history_duration_ms', true);
+const savedTrend = new Trend('saved_papers_duration_ms', true);
 const deepDiveCacheTrend = new Trend('deep_dive_cache_duration_ms', true);
 const errorRate = new Rate('http_error_rate');
 
 export const options = {
   scenarios: {
-    gateway_health_burst: {
+    health_50_vus: {
       executor: 'constant-vus',
       exec: 'hitHealth',
       vus: 50,
       duration: '15s',
       startTime: '0s',
     },
-    api_persistence_and_cache: {
+    api_workload_ramp: {
       executor: 'ramping-vus',
       exec: 'hitWorkload',
       startVUs: 10,
@@ -41,8 +41,7 @@ export const options = {
 export function hitHealth() {
   const res = http.get(`${BASE_URL}/health`);
   healthTrend.add(res.timings.duration);
-  const ok = check(res, { 'health 200': (r) => r.status === 200 });
-  errorRate.add(!ok);
+  errorRate.add(!check(res, { 'health 200': (r) => r.status === 200 }));
 }
 
 export function hitWorkload() {
@@ -51,24 +50,21 @@ export function hitWorkload() {
     Authorization: `Bearer ${AUTH_TOKEN}`,
   };
 
-  // 1. Authenticated PostgreSQL History query (4-table selectinload on seeded 382k-row DB)
   const hRes = http.get(`${BASE_URL}/history?limit=20`, { headers });
   historyTrend.add(hRes.timings.duration);
   errorRate.add(!check(hRes, { 'history 200': (r) => r.status === 200 }));
 
-  // 2. Authenticated Saved Papers query
   const sRes = http.get(`${BASE_URL}/saved-papers?limit=20`, { headers });
   savedTrend.add(sRes.timings.duration);
   errorRate.add(!check(sRes, { 'saved 200': (r) => r.status === 200 }));
 
-  // 3. Cached Deep-Dive endpoint (zero external network/LLM calls)
   const payload = JSON.stringify({
-    title: 'Attention Is All You Need',
+    title: 'LoRA: Low-Rank Adaptation of Large Language Models',
     url: CACHED_PAPER_URL,
-    authors: ['Ashish Vaswani'],
-    published: '2017-06-12',
+    authors: ['Edward J. Hu'],
+    published: '2021-06-17',
     category: 'cs.CL',
-    abstract: 'The Transformer architecture based solely on attention mechanisms.',
+    abstract: 'Low-rank adaptation freezes pretrained weights.',
   });
   const dRes = http.post(`${BASE_URL}/api/v1/research/deep-dive`, payload, { headers });
   deepDiveCacheTrend.add(dRes.timings.duration);

@@ -1,0 +1,8 @@
+[tool.pyrefly]
+search-path = [".", "backend"]
+python-version = "3.10"
+project-excludes = ["**/__pycache__", "**/.venv", "**/node_modules"]
+
+[tool.pyright]
+extraPaths = ["backend"]
+pythonVersion = "3.10"

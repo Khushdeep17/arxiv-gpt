@@ -237,6 +237,35 @@ def _build_prompt_content(paper: dict) -> str:
     return "\n\n".join(m["content"] for m in _build_messages(paper))
 
 
+def _build_completion_kwargs(
+    messages: list[dict],
+    max_tokens: int,
+    reasoning_effort: str = "low",
+) -> dict[str, Any]:
+    """Build Groq completion kwargs with task-appropriate reasoning effort for gpt-oss models."""
+    kwargs: dict[str, Any] = {
+        "model": settings.SUMMARY_MODEL_NAME,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
+    }
+    if reasoning_effort and "gpt-oss" in settings.SUMMARY_MODEL_NAME.lower():
+        kwargs["reasoning_effort"] = reasoning_effort
+    return kwargs
+
+
+def _strip_unsupported_kwargs(kwargs: dict[str, Any], exc: Exception) -> bool:
+    """Remove unsupported optional parameters on fallback retry; returns True if kwargs changed."""
+    err_msg = str(exc).lower()
+    changed = False
+    for opt in ("response_format", "reasoning_effort"):
+        if opt in err_msg and opt in kwargs:
+            kwargs.pop(opt, None)
+            changed = True
+    return changed
+
+
 class SummarizerService:
     """
     Pure Python & Groq SDK summarization service.
@@ -244,43 +273,43 @@ class SummarizerService:
     """
 
     @staticmethod
-    async def _create_completion_async(client: AsyncGroq, messages: list[dict], max_tokens: int):
+    async def _create_completion_async(
+        client: AsyncGroq,
+        messages: list[dict],
+        max_tokens: int,
+        reasoning_effort: str = "low",
+    ):
+        kwargs = _build_completion_kwargs(messages, max_tokens, reasoning_effort=reasoning_effort)
         try:
-            return await client.chat.completions.create(
-                model=settings.SUMMARY_MODEL_NAME,
-                messages=messages,
-                temperature=0.1,
-                max_tokens=max_tokens,
-                response_format={"type": "json_object"},
-            )
+            return await client.chat.completions.create(**kwargs)
         except Exception as exc:
-            if "response_format" in str(exc).lower():
-                return await client.chat.completions.create(
-                    model=settings.SUMMARY_MODEL_NAME,
-                    messages=messages,
-                    temperature=0.1,
-                    max_tokens=max_tokens,
-                )
+            if _strip_unsupported_kwargs(kwargs, exc):
+                return await client.chat.completions.create(**kwargs)
             raise
 
     @staticmethod
     async def _summarize_core_async(paper: dict, raise_on_rate_limit: bool = False) -> dict:
         client = _get_async_client()
         has_full_text = bool(str(paper.get("full_text") or "").strip())
-        # Sized for Groq 8K TPM ceiling: compact 1000-token abstract budget + 2200 for deep dive
-        token_budget = 2200 if has_full_text else 1000
+        # Abstract scan uses low reasoning (fast structured extraction); full-PDF uses medium reasoning for deeper synthesis
+        reasoning_effort = "medium" if has_full_text else "low"
+        token_budget = 2600 if has_full_text else 1200
         messages = _build_messages(paper, max_full_text_chars=13500)
         max_attempts = 1 if raise_on_rate_limit else 2
 
         for attempt in range(max_attempts):
             try:
                 try:
-                    response = await SummarizerService._create_completion_async(client, messages, token_budget)
+                    response = await SummarizerService._create_completion_async(
+                        client, messages, token_budget, reasoning_effort=reasoning_effort
+                    )
                 except Exception as exc:
                     if has_full_text and _is_payload_too_large_error(exc):
                         logger.warning("Deep-dive payload exceeded model TPM window; retrying with compact 7.5k char slice.")
                         compact_messages = _build_messages(paper, max_full_text_chars=7500)
-                        response = await SummarizerService._create_completion_async(client, compact_messages, 1800)
+                        response = await SummarizerService._create_completion_async(
+                            client, compact_messages, 2000, reasoning_effort="low"
+                        )
                     else:
                         raise
 
@@ -335,25 +364,16 @@ class SummarizerService:
     def summarize(paper: dict) -> dict:
         client = _get_sync_client()
         has_full_text = bool(str(paper.get("full_text") or "").strip())
-        token_budget = 2200 if has_full_text else 1500
+        reasoning_effort = "medium" if has_full_text else "low"
+        token_budget = 2600 if has_full_text else 1500
         messages = _build_messages(paper, max_full_text_chars=13500)
+        kwargs = _build_completion_kwargs(messages, token_budget, reasoning_effort=reasoning_effort)
         try:
             try:
-                response = client.chat.completions.create(
-                    model=settings.SUMMARY_MODEL_NAME,
-                    messages=messages,
-                    temperature=0.1,
-                    max_tokens=token_budget,
-                    response_format={"type": "json_object"},
-                )
+                response = client.chat.completions.create(**kwargs)
             except Exception as exc:
-                if "response_format" in str(exc).lower():
-                    response = client.chat.completions.create(
-                        model=settings.SUMMARY_MODEL_NAME,
-                        messages=messages,
-                        temperature=0.1,
-                        max_tokens=token_budget,
-                    )
+                if _strip_unsupported_kwargs(kwargs, exc):
+                    response = client.chat.completions.create(**kwargs)
                 else:
                     raise
 

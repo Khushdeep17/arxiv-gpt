@@ -1,0 +1,89 @@
+{
+  "ai": {
+    "models": {
+      "planner": "qwen/qwen3.8-27b",
+      "summarizer": "openai/gpt-oss-120b"
+    },
+    "n_queries_run": 20,
+    "n_queries_succeeded": 20,
+    "total_papers": 60,
+    "reliability_pct": 100.0,
+    "schema_validity_pct": 100.0,
+    "non_fallback_pct": 100.0,
+    "completeness_pct": 100.0,
+    "checked_numbers": 51,
+    "grounded_numbers": 50,
+    "numeric_grounding_pct": 98.0,
+    "avg_latency_s": 3.03,
+    "p50_latency_s": 2.48,
+    "p95_latency_s": 4.95,
+    "stage_means_s": {
+      "plan": 0.35,
+      "fetch": 0.28,
+      "critic": 0.0,
+      "parallel_summarize": 2.4
+    }
+  },
+  "systems": {
+    "timestamp_utc": "2026-11-30T15:36:37Z",
+    "redis_cache": {
+      "n_requests": 50,
+      "redis_hit_p50_ms": 12.08,
+      "redis_hit_p95_ms": 15.89,
+      "redis_hit_avg_ms": 12.63
+    },
+    "rate_limiter": {
+      "burst_size": 15,
+      "configured_limit": 6,
+      "allowed_200": 6,
+      "blocked_429": 9,
+      "exact_quota_enforced": true,
+      "retry_after_headers_present": true
+    },
+    "k6_load_test": {
+      "http_reqs": {
+        "count": 5272,
+        "rate_rps": 127.66,
+        "avg_ms": null,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "http_req_duration": {
+        "count": null,
+        "rate_rps": null,
+        "avg_ms": 299.02,
+        "p50_ms": 215.08,
+        "p95_ms": 690.45
+      },
+      "health_duration_ms": {
+        "count": null,
+        "rate_rps": null,
+        "avg_ms": 207.85,
+        "p50_ms": 195.8,
+        "p95_ms": 290.39
+      },
+      "history_duration_ms": {
+        "count": null,
+        "rate_rps": null,
+        "avg_ms": 482.46,
+        "p50_ms": 486.19,
+        "p95_ms": 735.56
+      },
+      "saved_papers_duration_ms": {
+        "count": null,
+        "rate_rps": null,
+        "avg_ms": 489.37,
+        "p50_ms": 497.44,
+        "p95_ms": 768.08
+      },
+      "deep_dive_cache_duration_ms": {
+        "count": null,
+        "rate_rps": null,
+        "avg_ms": 527.28,
+        "p50_ms": 529.61,
+        "p95_ms": 806.92
+      },
+      "http_error_rate": 0.0
+    }
+  }
+}

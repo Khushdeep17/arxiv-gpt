@@ -7,13 +7,13 @@
 [![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)](https://redis.io)
 [![Tests](https://img.shields.io/badge/Tests-322_Passed-brightgreen)](https://github.com/Khushdeep17/arxiv-gpt/actions/workflows/ci.yml)
 
-**arXiv-GPT** is an async full-stack AI research assistant that turns queries into 6-field paper summaries, cross-document syntheses, and PDF briefings — streamed via SSE and backed by PostgreSQL, Redis, Argon2id/JWT + Google OAuth2, and AWS S3.
+**arXiv-GPT** is an async full-stack AI research assistant that turns free-text queries into structured 6-field paper summaries, cross-document syntheses, and downloadable PDF briefings streamed over Server-Sent Events (SSE).
 
 **Live Demo:** [https://arxiv-gpt.onrender.com/](https://arxiv-gpt.onrender.com/)
 
 ---
 
-## System Flow
+## System Architecture & Visual Proof
 
 ```mermaid
 flowchart LR
@@ -27,54 +27,44 @@ flowchart LR
     API <-->|Limits • Blacklist • Cache| Redis[("Redis")]
 ```
 
-`POST /api/v1/research/jobs` queues a background `ResearchGraph` task (`202 Accepted`) and streams progress (`PLANNING → FETCHING → EVALUATING → SUMMARIZING → SYNTHESIZING → COMPLETE`) over SSE. `qwen/qwen3.8-27b` plans and self-corrects arXiv queries; `openai/gpt-oss-120b` concurrently extracts 6-field Pydantic V2 summaries, on-demand full-PDF Deep Dives (`pypdf`), and cross-paper syntheses cached in PostgreSQL & Redis.
+![arXiv-GPT Unified 4-Metric Evaluation Dashboard](evaluation/evaluation_dashboard.png)
 
 ---
 
 ## Tech Stack
 
-| Layer | Stack |
-| :--- | :--- |
-| **Frontend** | React 18, Tailwind CSS, React Router, Axios |
-| **Backend** | Python 3.10, FastAPI, Uvicorn, Pydantic v2, httpx |
-| **AI & PDFs** | Groq SDK (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`), `arxiv`, `tenacity`, `pypdf`, `reportlab` |
-| **Data & Cache** | PostgreSQL 16 (Neon), SQLAlchemy 2.0, `psycopg` v3, Alembic, Redis 7 (Upstash), AWS S3 (`boto3`) |
-| **Auth & CI/CD** | `argon2-cffi`, `PyJWT`, Google OAuth2, Resend, `unittest`/`pytest`, Jest, GitHub Actions, Docker |
+- **Frontend:** React 18, Tailwind CSS, React Router, Axios
+- **Backend:** Python 3.10, FastAPI, Uvicorn, Pydantic v2, httpx, `asyncio` / SSE
+- **AI & Document Engine:** Groq SDK (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`), `arxiv`, `pypdf`, `reportlab`
+- **Database & Cache:** PostgreSQL 16 (Neon), SQLAlchemy 2.0, `psycopg` v3, Alembic, Redis 7 (Upstash), AWS S3 (`boto3`)
+- **Auth & DevOps:** `argon2-cffi`, `PyJWT`, Google OAuth2, Resend, Docker (multi-stage), GitHub Actions
 
 ---
 
-## Benchmarks
+## Key Features
 
-Full reports & charts: [AI Evaluation](evaluation_v2/AI_EVALUATION_REPORT.md) · [SDE Systems Evaluation](evaluation_v2/SDE_EVALUATION_REPORT.md)
+- **Autonomous Agentic Pipeline (`ResearchGraph`):** `qwen/qwen3.8-27b` plans arXiv taxonomy queries and self-corrects low-relevance retrievals via a critic loop before dispatching concurrent `openai/gpt-oss-120b` summarization pools over **SSE** (`202 Accepted` async job tickets).
+- **Strict 6-Field Extraction & PDF Deep Dives:** Enforces deterministic Pydantic v2 schemas (`TL;DR`, `Key Contributions`, `Methods`, `Results`, `Why It Matters`, `Citation`), supports on-demand full-PDF parsing (`pypdf`) and cross-paper synthesis, and compiles shareable **ReportLab** PDFs stored in **AWS S3**.
+- **Multi-Tier Caching & Sliding-Window Throttling:** Serves repeat Deep Dives from **Redis L1 / PostgreSQL L2** caches (`sha256` keys) while enforcing per-IP/per-user burst quotas via Redis sorted-set (`ZADD`/`ZCARD`) sliding windows (`HTTP 429` + `Retry-After`).
+- **Production Auth & RBAC:** Supports **Argon2id** password hashing, stateless **JWT** auth with Redis logout blacklists, **Google OAuth2**, **Resend** password-reset emails, bookmarking, search history persistence, and an **Admin** telemetry dashboard.
 
-| Category | Metric | Measured Result |
+---
+
+## Verified Benchmarks
+
+Full breakdown: [Unified Evaluation Report](evaluation/REPORT.md)
+
+| # | Metric | Measured Result |
 | :--- | :--- | :--- |
-| **AI (20 Queries · 60 Papers)** | Non-Fallback & 6-Field Schema Validity | **100.0%** (`20/20` queries, `60/60` papers, `8/8` syntheses) |
-| **AI Grounding & Retrieval** | Numeric Grounding · Top-3 Term Hit | **96.5%** (`55/57`) · **100.0%** |
-| **AI Latency** | Async Search P50 · On-Demand Synthesis | **5.33s P50** (`8.60s` avg) · `2.11s` avg |
-| **PostgreSQL (`382k` Rows)** | `EXPLAIN ANALYZE` Index Speedup | `21.98ms →` **`0.081ms`** (**271.3x** on `100k` summaries) |
-| **Load & Cache (`k6` · 50 VUs)** | Throughput · Redis `/deep-dive` P50 | **110.5 req/s** (`0.00%` err) · **`14.58ms` P50** |
-| **Rate Limit, Docker & Tests** | Burst Quota · Image Size · Tests | **6/9** `429` exact · **`452.9 MB`** (`-83.6%`) · **322 passed** (`83%` BE cov) |
+| **1** | **End-to-End AI Latency (`20` Queries · `60` Papers)** | **`2.48s` P50** · **`3.03s` avg** (`P95 4.95s`) |
+| **2** | **Reliability, 6-Field Schema & Numeric Grounding** | **`100.0%`** reliable (`20/20`) · **`100.0%`** valid & non-fallback · **`98.0%`** (`50/51`) grounded |
+| **3** | **Single-Request Redis Cache Hit (`n=50`)** | **`12.08ms` P50** (`15.89ms` P95 · **`251x` faster** vs cold search) |
+| **4** | **`k6` Load (`50` VUs) · Rate Limit · Tests** | **`127.66 req/s`** (`5,272` reqs, `0.00%` err, `690.5ms` P95) · **6 allowed, 9 rejected of 15** (`429`) · **322 passed** |
 
 ---
 
-## Quickstart & Tests
+## Author & Contact
 
-```bash
-cp .env.example .env   # set GROQ_API_KEY and 32+ char JWT_SECRET_KEY
-docker compose up --build
-```
-
-```bash
-cd backend && python -m unittest discover -s app/tests -v   # 244 backend tests
-cd frontend && npm test -- --watchAll=false                 # 78 frontend tests
-```
-
----
-
-## Known Limitations & License
-
-- Single-instance `asyncio` jobs/SSE (restarts drop in-flight jobs) and per-process memory fallback if Redis is down.
-- Repeat searches rotate via Redis `seen:papers`; `ArxivService` uses untimed `lru_cache(maxsize=32)`; PDF/S3/Argon2id/DB run synchronously in-process; admin role is granted via SQL.
-
-MIT License · [LICENSE](LICENSE)
+- **Khushdeep Singh** — B.Tech DSAI, IIIT Naya Raipur
+- **GitHub:** [Khushdeep17](https://github.com/Khushdeep17) · **LinkedIn:** [Khushdeep Singh](https://www.linkedin.com/in/khushdeep-singh-5560b9252/) · **Google Scholar:** [Profile](https://scholar.google.com/citations?user=V8a3FDAAAAAJ&hl=en)
+- **Email:** [khushdeep22102@iiitnr.edu.in](mailto:khushdeep22102@iiitnr.edu.in)

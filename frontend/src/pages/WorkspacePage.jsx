@@ -724,36 +724,14 @@ export default function WorkspacePage() {
                       </span>
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="font-semibold text-dark-primary truncate">
-                          {user?.full_name || "Signed in"}
-                        </p>
-                        {user?.role === "admin" && (
-                          <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
-                            Admin
-                          </span>
-                        )}
-                      </div>
+                      <p className="font-semibold text-dark-primary truncate">
+                        {user?.full_name || "Signed in"}
+                      </p>
                       <p className="text-dark-muted truncate text-[11px] mt-0.5">
                         {user?.email}
                       </p>
                     </div>
                   </div>
-
-                  {user?.role === "admin" && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setUserMenuOpen(false);
-                        setAdminModalOpen(true);
-                      }}
-                      className="w-full flex items-center gap-2.5 px-4 py-2.5 text-amber-300 hover:bg-dark-card-hover hover:text-amber-200 transition-colors font-medium text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-500 cursor-pointer"
-                    >
-                      <ShieldCheck className="w-4 h-4 text-amber-400" />
-                      <span>Admin Dashboard</span>
-                    </button>
-                  )}
 
                   <Link
                     to="/settings"
