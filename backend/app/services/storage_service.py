@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import boto3
+from boto3.exceptions import S3UploadFailedError
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
@@ -35,19 +36,31 @@ _EXPIRY = settings.S3_PRESIGN_EXPIRY
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+def _strip_expect_header(request, **kwargs):
+    """Avoid 100-continue stalls on PutObject/UploadPart across proxies and Windows TLS sockets."""
+    request.headers.pop("Expect", None)
+
+
 def _client():
     """Build a boto3 S3 client with regional endpoint & SigV4 to avoid 307 CORS blocks."""
     kwargs = {
         "region_name": _REGION,
         "endpoint_url": f"https://s3.{_REGION}.amazonaws.com",
-        "config": Config(signature_version="s3v4"),
+        "config": Config(
+            signature_version="s3v4",
+            connect_timeout=10,
+            read_timeout=30,
+        ),
     }
     if settings.AWS_ACCESS_KEY_ID and settings.AWS_SECRET_ACCESS_KEY:
         kwargs.update(
             aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
             aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
         )
-    return boto3.client("s3", **kwargs)
+    client = boto3.client("s3", **kwargs)
+    client.meta.events.register("before-send.s3.PutObject", _strip_expect_header)
+    client.meta.events.register("before-send.s3.UploadPart", _strip_expect_header)
+    return client
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +98,7 @@ def upload_pdf(local_path: str, s3_key: Optional[str] = None) -> Optional[str]:
 
     except NoCredentialsError:
         logger.warning("S3 upload skipped — no AWS credentials found")
-    except (BotoCoreError, ClientError) as exc:
+    except (BotoCoreError, ClientError, S3UploadFailedError) as exc:
         logger.warning("S3 upload failed for %s: %s", local_path, exc)
 
     return None
@@ -189,9 +202,11 @@ def local_pdf_candidates(safe_filename: str) -> List[str]:
 
 
 def find_local_pdf_path(safe_filename: str) -> Optional[str]:
-    """Return the first existing regular file path for a local PDF report."""
+    """Return the first existing regular file path inside a local data directory."""
     for candidate in local_pdf_candidates(safe_filename):
-        if os.path.isfile(candidate):
+        data_dir = os.path.realpath(os.path.dirname(candidate))
+        resolved = os.path.realpath(candidate)
+        if resolved.startswith(data_dir + os.sep) and os.path.isfile(resolved):
             return candidate
     return None
 
@@ -200,9 +215,11 @@ def delete_local_pdf(filename: str) -> bool:
     """Delete a generated PDF report from local data directories if present."""
     deleted_any = False
     for candidate in dict.fromkeys(os.path.abspath(p) for p in local_pdf_candidates(filename)):
-        if os.path.isfile(candidate):
+        data_dir = os.path.realpath(os.path.dirname(candidate))
+        resolved = os.path.realpath(candidate)
+        if resolved.startswith(data_dir + os.sep) and os.path.isfile(resolved):
             try:
-                os.remove(candidate)
+                os.remove(resolved)
                 logger.info("Deleted local PDF report %s", candidate)
                 deleted_any = True
             except OSError as exc:

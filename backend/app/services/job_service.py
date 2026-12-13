@@ -74,6 +74,18 @@ class JobService:
             except Exception as exc:
                 logger.debug("Failed to deliver SSE event to queue: %s", exc)
 
+    @staticmethod
+    def can_access_job(job: Optional[Dict[str, Any]], user_id: Optional[uuid.UUID]) -> bool:
+        """Allow public access to guest jobs (user_id is None); restrict owned jobs to their owner."""
+        if not job:
+            return False
+        owner_id = job.get("user_id")
+        if owner_id is None:
+            return True
+        if user_id is None:
+            return False
+        return str(owner_id) == str(user_id)
+
     @classmethod
     async def get_job(cls, job_id: str) -> Optional[Dict[str, Any]]:
         """Retrieves job state from Redis or memory."""
@@ -105,11 +117,13 @@ class JobService:
         now = time.time()
         job = cls._jobs.get(job_id)
         if not job:
+            job = await cache_get(f"job:state:{job_id}")
+        if not job:
             job = {
                 "job_id": job_id,
                 "created_at": now,
             }
-            cls._jobs[job_id] = job
+        cls._jobs[job_id] = job
 
         job["status"] = status
         job["stage"] = stage

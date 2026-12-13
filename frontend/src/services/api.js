@@ -1,4 +1,5 @@
 import axios from "axios";
+import { buildSseHeaders, parseSseChunks } from "./sseUtils";
 
 // ----------------------------------------------------------------
 // Token storage helpers — single source of truth.
@@ -115,7 +116,10 @@ export const subscribeToJobStream = (jobId, onProgress, onComplete, onError) => 
   const host = typeof window !== "undefined" && window.location?.hostname === "127.0.0.1" ? "127.0.0.1" : "localhost";
   const baseUrl = isLocalDev ? `http://${host}:8000` : "";
   const url = `${baseUrl}/api/v1/research/jobs/${encodeURIComponent(jobId)}/stream`;
-  const eventSource = new EventSource(url);
+  const token = tokenStorage.get();
+
+  let eventSource = null;
+  let fetchController = null;
   let isDone = false;
   let pollTimer = null;
 
@@ -125,10 +129,17 @@ export const subscribeToJobStream = (jobId, onProgress, onComplete, onError) => 
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    eventSource.close();
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    if (fetchController) {
+      fetchController.abort();
+      fetchController = null;
+    }
   };
 
-  // Resilient polling fallback whenever EventSource drops while the job is still running
+  // Resilient polling fallback whenever SSE drops while the job is still running
   const startFallbackPolling = (startedAt = Date.now()) => {
     const MAX_POLL_DURATION_MS = 180000;
     const pollOnce = async () => {
@@ -169,41 +180,138 @@ export const subscribeToJobStream = (jobId, onProgress, onComplete, onError) => 
     pollOnce();
   };
 
-  eventSource.addEventListener("progress", (e) => {
-    if (isDone) return;
-    try {
-      const data = JSON.parse(e.data);
-      onProgress(data);
-    } catch (err) {
-      console.error("SSE parse error:", err);
+  const handleSseEvent = (eventName, rawData) => {
+    if (isDone) return true;
+    if (eventName === "progress") {
+      try {
+        onProgress(JSON.parse(rawData));
+      } catch (err) {
+        console.error("SSE parse error:", err);
+      }
+      return false;
     }
+    if (eventName === "complete") {
+      try {
+        const data = JSON.parse(rawData);
+        stopAll();
+        onComplete(data);
+      } catch (err) {
+        console.error("SSE parse error:", err);
+        stopAll();
+      }
+      return true;
+    }
+    if (eventName === "error") {
+      stopAll();
+      try {
+        onError(JSON.parse(rawData) || { error: "Research job failed" });
+      } catch {
+        onError({ error: "Research job failed" });
+      }
+      return true;
+    }
+    return false;
+  };
+
+  // Native EventSource cannot attach Authorization headers, so authenticated users
+  // stream via fetch + ReadableStream to preserve Bearer auth without leaking tokens in URLs.
+  if (token && typeof fetch === "function") {
+    fetchController = typeof AbortController !== "undefined" ? new AbortController() : null;
+    (async () => {
+      try {
+        const response = await fetch(url, {
+          method: "GET",
+          headers: buildSseHeaders(token),
+          ...(fetchController ? { signal: fetchController.signal } : {}),
+        });
+
+        if (response.status === 401) {
+          const hadToken = Boolean(tokenStorage.get());
+          tokenStorage.clear();
+          if (hadToken && typeof window !== "undefined") {
+            window.dispatchEvent(new Event("auth:unauthorized"));
+          }
+          stopAll();
+          onError({ error: "Session expired. Please sign in again." });
+          return;
+        }
+
+        if (response.status === 403 || response.status === 404) {
+          stopAll();
+          onError({
+            error:
+              response.status === 403
+                ? "Not authorized to access this research job."
+                : "Research job not found.",
+          });
+          return;
+        }
+
+        if (!response.ok || !response.body?.getReader) {
+          if (!isDone) startFallbackPolling();
+          return;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+
+        while (!isDone) {
+          const { value, done } = await reader.read();
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done });
+            const { events, remainder } = parseSseChunks(buffer);
+            buffer = remainder;
+            for (const evt of events) {
+              if (handleSseEvent(evt.event, evt.data)) {
+                return;
+              }
+            }
+          }
+          if (done) {
+            if (buffer.trim()) {
+              const { events } = parseSseChunks(`${buffer}\n\n`);
+              for (const evt of events) {
+                if (handleSseEvent(evt.event, evt.data)) {
+                  return;
+                }
+              }
+            }
+            if (!isDone) {
+              startFallbackPolling();
+            }
+            return;
+          }
+        }
+      } catch (err) {
+        if (isDone || err?.name === "AbortError") return;
+        startFallbackPolling();
+      }
+    })();
+
+    return stopAll;
+  }
+
+  eventSource = new EventSource(url);
+
+  eventSource.addEventListener("progress", (e) => {
+    handleSseEvent("progress", e.data);
   });
 
   eventSource.addEventListener("complete", (e) => {
-    if (isDone) return;
-    try {
-      const data = JSON.parse(e.data);
-      stopAll();
-      onComplete(data);
-    } catch (err) {
-      console.error("SSE parse error:", err);
-      stopAll();
-    }
+    handleSseEvent("complete", e.data);
   });
 
   eventSource.addEventListener("error", (e) => {
     if (isDone) return;
-    eventSource.close();
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
 
     // Server-emitted named `event: error` contains structured JSON payload
     if (e.data) {
-      isDone = true;
-      try {
-        const data = JSON.parse(e.data);
-        onError(data || { error: "Research job failed" });
-      } catch {
-        onError({ error: "Research job failed" });
-      }
+      handleSseEvent("error", e.data);
       return;
     }
 

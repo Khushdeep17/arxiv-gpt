@@ -2,6 +2,7 @@ import os
 import logging
 import re
 import unicodedata
+import uuid
 from datetime import datetime
 from xml.sax.saxutils import escape
 
@@ -125,7 +126,7 @@ class PDFService:
             safe_query = "".join(ch for ch in safe_query if ch.isalnum() or ch in ("_", "-", "."))[:50]
             filename = os.path.join(
                 output_dir,
-                f"arxiv_gpt_{safe_query}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+                f"arxiv_gpt_{safe_query}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}.pdf"
             )
 
             doc = SimpleDocTemplate(

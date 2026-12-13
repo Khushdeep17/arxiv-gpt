@@ -26,6 +26,7 @@ from typing import TypedDict, Optional, List
 
 from groq import AsyncGroq, Groq
 from app.core.config import settings
+from app.services.groq_errors import log_groq_failure
 
 logger = logging.getLogger(__name__)
 
@@ -178,10 +179,9 @@ class SynthesisService:
         if not papers:
             return None
 
-        client = _get_async_client()
-        prompt_content = _format_papers_for_prompt(papers, query)
-
         try:
+            client = _get_async_client()
+            prompt_content = _format_papers_for_prompt(papers, query)
             model_name = settings.SYNTHESIS_MODEL_NAME
             messages = [
                 {"role": "system", "content": SYNTHESIS_SYSTEM_PROMPT},
@@ -212,7 +212,13 @@ class SynthesisService:
             return synthesis
 
         except Exception as exc:
-            logger.warning("Synthesis LLM call failed (%s); using resilient fallback synthesis.", exc)
+            log_groq_failure(
+                logger,
+                "SynthesisService.synthesize_async",
+                exc,
+                "Using resilient fallback synthesis.",
+                final=False,
+            )
             return _fallback_synthesis(papers, query)
 
     @staticmethod

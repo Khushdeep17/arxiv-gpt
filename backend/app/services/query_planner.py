@@ -28,6 +28,7 @@ from typing import TypedDict
 
 from groq import AsyncGroq, Groq
 from app.core.config import settings
+from app.services.groq_errors import log_groq_failure
 
 logger = logging.getLogger(__name__)
 
@@ -175,8 +176,8 @@ class QueryPlanner:
         Calls PLANNER_MODEL (default: qwen/qwen3.8-27b) asynchronously.
         Returns a QueryPlan dict; never raises — falls back gracefully.
         """
-        client = _get_async_client()
         try:
+            client = _get_async_client()
             response = await client.chat.completions.create(
                 model=PLANNER_MODEL,
                 messages=[
@@ -195,7 +196,13 @@ class QueryPlanner:
             )
             return plan
         except Exception as exc:
-            logger.warning("QueryPlanner LLM call failed (%s); using fallback plan.", exc)
+            log_groq_failure(
+                logger,
+                "QueryPlanner.plan_async",
+                exc,
+                "Using fallback query plan.",
+                final=False,
+            )
             return _fallback_plan(query)
 
     @staticmethod
@@ -237,8 +244,8 @@ class QueryPlanner:
         if match_count >= 1 or len(meaningful_terms) <= 1:
             return True, f"Keyword alignment confirmed ({match_count}/{len(meaningful_terms)} terms matched)."
 
-        client = _get_async_client()
         try:
+            client = _get_async_client()
             sample_titles = "; ".join(f"'{p.get('title', '')}'" for p in papers[:3])
             eval_prompt = (
                 f"User research question: '{raw_query}'\n"
@@ -257,7 +264,13 @@ class QueryPlanner:
                 data = json.loads(match.group(0))
                 return bool(data.get("relevant", True)), str(data.get("reason", "LLM relevance verified."))
         except Exception as exc:
-            logger.warning("Relevance evaluation LLM call failed (%s); accepting as fallback.", exc)
+            log_groq_failure(
+                logger,
+                "QueryPlanner.evaluate_relevance_async",
+                exc,
+                "Accepting relevance via fallback heuristic.",
+                final=False,
+            )
 
         return True, "Relevance accepted via fallback heuristic."
 
@@ -267,8 +280,8 @@ class QueryPlanner:
         Self-Correction refinement node:
         Generates a broadened / relaxed arXiv query string based on failure critique.
         """
-        client = _get_async_client()
         try:
+            client = _get_async_client()
             user_msg = (
                 f"Original research topic: {raw_query}\n"
                 f"Failed query: {failed_query}\n"
@@ -289,7 +302,13 @@ class QueryPlanner:
                 logger.info("QueryPlanner self-correction: '%s' -> '%s'", failed_query[:50], refined[:80])
                 return refined
         except Exception as exc:
-            logger.warning("Query refinement LLM call failed (%s); using heuristic relaxation.", exc)
+            log_groq_failure(
+                logger,
+                "QueryPlanner.refine_query_async",
+                exc,
+                "Using heuristic query relaxation.",
+                final=False,
+            )
 
         relaxed = raw_query.replace('"', '').replace("'", "").strip()
         return f"({relaxed}) AND (cat:cs.AI OR cat:cs.LG)"

@@ -49,7 +49,20 @@ app = FastAPI(
     description="Distributed Production AI Research Assistant API",
     version="2.1",
     lifespan=lifespan,
+    docs_url=None if settings.RENDER else "/docs",
+    redoc_url=None if settings.RENDER else "/redoc",
+    openapi_url=None if settings.RENDER else "/openapi.json",
 )
+
+
+def _is_docs_path(path: str) -> bool:
+    return (
+        path == "/docs"
+        or path.startswith("/docs/")
+        or path == "/redoc"
+        or path.startswith("/redoc/")
+        or path == "/openapi.json"
+    )
 
 
 # Registered first -> innermost middleware; CORS and observability wrap 429 responses too
@@ -106,6 +119,29 @@ async def add_request_observability(request: Request, call_next):
     return response
 
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Gate API schema docs in Render production and attach standard HTTP security headers."""
+    if settings.RENDER and _is_docs_path(request.url.path):
+        response = JSONResponse(status_code=404, content={"detail": "Not Found"})
+    else:
+        response = await call_next(request)
+
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    )
+    if settings.RENDER:
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        )
+    return response
+
+
 # Registered last -> outermost middleware so 429/500 responses receive CORS headers
 _effective_cors_origins = list(settings.CORS_ORIGINS)
 if not settings.RENDER:
@@ -157,14 +193,14 @@ if STATIC_ASSETS_DIR.is_dir():
 def _serve_index_or_api_status():
     if INDEX_HTML_PATH.is_file():
         return FileResponse(str(INDEX_HTML_PATH), headers=HTML_CACHE_HEADERS)
-    return JSONResponse(
-        {
-            "service": "arXiv-GPT API",
-            "version": "2.1",
-            "status": "operational",
-            "docs": "/docs",
-        }
-    )
+    payload = {
+        "service": "arXiv-GPT API",
+        "version": "2.1",
+        "status": "operational",
+    }
+    if not settings.RENDER:
+        payload["docs"] = "/docs"
+    return JSONResponse(payload)
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -194,6 +230,7 @@ def serve_spa_catchall(full_path: str):
         full_path.startswith("auth/")
         or full_path.startswith("api/")
         or full_path.startswith("docs")
+        or full_path.startswith("redoc")
         or full_path.startswith("openapi.json")
     ):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})

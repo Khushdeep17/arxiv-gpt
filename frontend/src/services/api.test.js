@@ -1,3 +1,5 @@
+import { buildSseHeaders, parseSseChunks } from "./sseUtils";
+
 /**
  * api.test.js
  *
@@ -107,5 +109,36 @@ describe("downloadPdfUrl", () => {
     const result = downloadPdfUrl("../../etc/passwd");
     expect(result).not.toContain("../");
     expect(result).toContain("%2F");
+  });
+});
+
+// ----------------------------------------------------------------
+// Authenticated SSE helpers (sseUtils.js)
+// ----------------------------------------------------------------
+describe("SSE authentication & frame parsing helpers", () => {
+  test("buildSseHeaders injects Bearer token when authenticated and omits when guest", () => {
+    expect(buildSseHeaders("jwt-abc-123")).toEqual({
+      Accept: "text/event-stream",
+      Authorization: "Bearer jwt-abc-123",
+    });
+    expect(buildSseHeaders(null)).toEqual({
+      Accept: "text/event-stream",
+    });
+  });
+
+  test("parseSseChunks parses multi-chunk events, CRLF, and skips ping comments", () => {
+    const chunk1 = ": ping\r\n\r\nevent: progress\r\ndata: {\"stage\":\"PLANNING\",\"progress\":15}\r\n\r\nevent: compl";
+    const first = parseSseChunks(chunk1);
+    expect(first.events).toEqual([
+      { event: "progress", data: "{\"stage\":\"PLANNING\",\"progress\":15}" },
+    ]);
+    expect(first.remainder).toBe("event: compl");
+
+    const chunk2 = `${first.remainder}ete\ndata: {"status":"COMPLETED"}\n\n`;
+    const second = parseSseChunks(chunk2);
+    expect(second.events).toEqual([
+      { event: "complete", data: '{"status":"COMPLETED"}' },
+    ]);
+    expect(second.remainder).toBe("");
   });
 });

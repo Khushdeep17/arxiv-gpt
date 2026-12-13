@@ -6,6 +6,7 @@ from typing import Any, Optional
 
 from groq import AsyncGroq, Groq
 from app.core.config import settings
+from app.services.groq_errors import is_groq_auth_error, log_groq_failure
 from app.services.pdf_extractor_service import slice_balanced_text
 
 logger = logging.getLogger(__name__)
@@ -289,16 +290,18 @@ class SummarizerService:
 
     @staticmethod
     async def _summarize_core_async(paper: dict, raise_on_rate_limit: bool = False) -> dict:
-        client = _get_async_client()
         has_full_text = bool(str(paper.get("full_text") or "").strip())
         # Abstract scan uses low reasoning (fast structured extraction); full-PDF uses medium reasoning for deeper synthesis
         reasoning_effort = "medium" if has_full_text else "low"
         token_budget = 2600 if has_full_text else 1200
         messages = _build_messages(paper, max_full_text_chars=13500)
         max_attempts = 1 if raise_on_rate_limit else 2
+        op_name = "SummarizerService.summarize_deep_dive_async" if raise_on_rate_limit else "SummarizerService.summarize_async"
+        paper_label = paper.get("title", "")[:50]
 
         for attempt in range(max_attempts):
             try:
+                client = _get_async_client()
                 try:
                     response = await SummarizerService._create_completion_async(
                         client, messages, token_budget, reasoning_effort=reasoning_effort
@@ -321,6 +324,16 @@ class SummarizerService:
                     raise ValueError("LLM returned empty contribution/method/result sections")
                 return parsed
             except Exception as e:
+                if is_groq_auth_error(e):
+                    log_groq_failure(
+                        logger,
+                        op_name,
+                        e,
+                        f"Returning fallback summary for '{paper_label}' without retrying.",
+                        final=True,
+                    )
+                    return _fallback_summary(paper)
+
                 if raise_on_rate_limit and (_is_rate_limit_error(e) or _is_payload_too_large_error(e)):
                     retry_secs = _extract_retry_after_seconds(e, default=25)
                     raise UpstreamRateLimitError(
@@ -339,15 +352,23 @@ class SummarizerService:
                         )
                         await asyncio.sleep(wait_secs)
                         continue
-                    logger.warning(
-                        "Transient summarize failure for '%s' (%s); retrying once.",
-                        paper.get("title", "")[:40],
+                    log_groq_failure(
+                        logger,
+                        op_name,
                         e,
+                        f"Retrying once for '{paper.get('title', '')[:40]}'.",
+                        final=False,
                     )
                     await asyncio.sleep(0.5)
                     continue
 
-                logger.error("Async LLM summary failed for '%s': %s", paper.get("title", "")[:50], e)
+                log_groq_failure(
+                    logger,
+                    op_name,
+                    e,
+                    f"Returning fallback summary for '{paper_label}'.",
+                    final=True,
+                )
                 return _fallback_summary(paper)
 
     @staticmethod
@@ -362,13 +383,13 @@ class SummarizerService:
 
     @staticmethod
     def summarize(paper: dict) -> dict:
-        client = _get_sync_client()
         has_full_text = bool(str(paper.get("full_text") or "").strip())
         reasoning_effort = "medium" if has_full_text else "low"
         token_budget = 2600 if has_full_text else 1500
         messages = _build_messages(paper, max_full_text_chars=13500)
         kwargs = _build_completion_kwargs(messages, token_budget, reasoning_effort=reasoning_effort)
         try:
+            client = _get_sync_client()
             try:
                 response = client.chat.completions.create(**kwargs)
             except Exception as exc:
@@ -383,5 +404,11 @@ class SummarizerService:
                 parsed["tldr"] = _fallback_summary(paper)["tldr"]
             return parsed
         except Exception as e:
-            logger.error("Sync LLM summary failed: %s", e)
+            log_groq_failure(
+                logger,
+                "SummarizerService.summarize",
+                e,
+                f"Returning fallback summary for '{paper.get('title', '')[:50]}'.",
+                final=True,
+            )
             return _fallback_summary(paper)

@@ -2,10 +2,11 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import uuid
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Depends, status
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.models.schemas import (
@@ -50,6 +51,23 @@ def _effective_max_results(request: SearchRequest, current_user: Optional[User])
     return request.max_results if current_user is not None else min(request.max_results, 10)
 
 
+def _authorize_job_access(job: Optional[dict], current_user: Optional[User]) -> None:
+    """Enforce owner-only access when job['user_id'] is set, while preserving guest jobs."""
+    if not job or job.get("user_id") is None:
+        return
+    if current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required to access this research job",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not JobService.can_access_job(job, current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to access this research job",
+        )
+
+
 # ---------------------------------------------------------------------------
 # SDE Milestone 2: Asynchronous Job Decoupling & Server-Sent Events (SSE)
 # ---------------------------------------------------------------------------
@@ -88,11 +106,19 @@ async def submit_research_job(
 
 
 @router.get("/api/v1/research/jobs/{job_id}/stream")
-async def stream_job_events(job_id: str):
+async def stream_job_events(
+    job_id: str,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+):
     """
     Server-Sent Events (SSE) endpoint providing real-time stage progression updates:
     PLANNING -> FETCHING -> EVALUATING -> SUMMARIZING -> SYNTHESIZING -> COMPLETE.
     """
+    job = await JobService.get_job(job_id)
+    if not job:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Research job not found")
+    _authorize_job_access(job, current_user)
+
     return StreamingResponse(
         JobService.stream_job_events(job_id),
         media_type="text/event-stream",
@@ -108,13 +134,17 @@ async def stream_job_events(job_id: str):
     "/api/v1/research/jobs/{job_id}",
     response_model=ResearchJobStatusResponse,
 )
-async def get_job_status(job_id: str):
+async def get_job_status(
+    job_id: str,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+):
     """
     Retrieves the current state and results for an asynchronous research job.
     """
     job = await JobService.get_job(job_id)
     if not job:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Research job not found")
+    _authorize_job_access(job, current_user)
     return job
 
 
@@ -400,11 +430,12 @@ def download_pdf(filename: str = Query(...), resolve: bool = Query(default=False
         or "/" in raw
         or "\\" in raw
         or ".." in raw
-        or "\x00" in raw
+        or any(ch in raw for ch in ("\x00", "\r", "\n", '"', "'", ";"))
         or not raw.lower().endswith(".pdf")
     ):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid PDF filename")
     safe = raw
+    header_safe = re.sub(r"[^a-zA-Z0-9._ -]", "_", safe) or "report.pdf"
 
     # --- S3 path: resolve URL or redirect to temporary presigned URL ---
     if storage_service.is_s3_configured():
@@ -412,12 +443,16 @@ def download_pdf(filename: str = Query(...), resolve: bool = Query(default=False
         presigned = storage_service.get_presigned_url(s3_key)
         if presigned:
             if resolve:
-                return {"storage": "s3", "download_url": presigned, "filename": safe}
+                return JSONResponse(
+                    content={"storage": "s3", "download_url": presigned, "filename": safe},
+                    headers={"Cache-Control": "no-store"},
+                )
             return RedirectResponse(
                 url=presigned,
                 status_code=status.HTTP_307_TEMPORARY_REDIRECT,
                 headers={
-                    "Content-Disposition": f'attachment; filename="{safe}"',
+                    "Content-Disposition": f'attachment; filename="{header_safe}"',
+                    "Cache-Control": "no-store",
                 },
             )
 
@@ -433,9 +468,9 @@ def download_pdf(filename: str = Query(...), resolve: bool = Query(default=False
     return FileResponse(
         path,
         media_type="application/pdf",
-        filename=safe,
+        filename=header_safe,
         headers={
-            "Content-Disposition": f'attachment; filename="{safe}"',
+            "Content-Disposition": f'attachment; filename="{header_safe}"',
             "Content-Type": "application/pdf",
         },
     )
